@@ -429,25 +429,7 @@ priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: st
             .Some(move said)
         },
         .Parakeet { model: pk } => {
-            let pk_abort = std.sync.Atomic.new(abort.is_set())
-            let done = std.sync.Atomic.new(false)
-            let watch = abort.cell_share()
-            let raw = scope {
-                let poller = fork {
-                    while !done.load(.Acquire) {
-                        if std.sync.Shared.with(watch, |c| c.load(.Acquire)) {
-                            pk_abort.store(true, .Release)
-                            break
-                        }
-                        std.sys.Clock.sleep(std.time.millis(5))
-                    }
-                }
-                let res = pk.transcribe(pcm, pk_abort)
-                done.store(true, .Release)
-                std.tasks.Task.join_ok(move poller)
-                res
-            }
-            std.sync.Shared.release_atomic(move watch)
+            let raw = pk.transcribe(pcm, abort)
             w.keep(.Parakeet { model: move pk })
             let mapped: std.Result<str, SpeechError> = match move raw {
                 .Ok(text) => .Ok(move text),
