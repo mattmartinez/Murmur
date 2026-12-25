@@ -22,26 +22,36 @@ priv fn pk_dot_blocks(row: [u8], x: [f32]) -> f32 {
     std.simd.f32x8.reduce_add(sum)
 }
 
-/// A weight matrix times one vector, plus `bias` when there is one.
-pub fn pk_project(file: [u8], t: ParakeetTensor, x: [f32], bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
-    let out = Vec.filled<f32>(t.rows, 0.0f32)
+/// A weight matrix times one vector, written into `out` plus `bias` when there is one.
+priv fn pk_project_into(file: [u8], t: ParakeetTensor, x: [f32], bias: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
     let size = t.row_bytes()
     let src = t.bytes(file)
+    if t.kind == .Q8_0 {
+        std.tasks.par_for_chunks_mut(mut out, PK_DOT_ROWS) { (c: u64, mut part: [f32]) -> () =>
+            for i in 0..part.len() {
+                let at = c * PK_DOT_ROWS + i
+                let sum = pk_dot_blocks(src[at * size..(at + 1) * size], x)
+                part[i] = if bias.is_empty() { sum } else { sum + bias[at] }
+            }
+        }
+        return
+    }
     std.tasks.par_for_chunks_mut(mut out, PK_DOT_ROWS) { (c: u64, mut part: [f32]) -> () =>
         let row = Vec.filled<f32>(t.cols, 0.0f32)
         for i in 0..part.len() {
             let at = c * PK_DOT_ROWS + i
-            let raw = src[at * size..(at + 1) * size]
+            pk_dequantize(t.kind, src[at * size..(at + 1) * size], mut row)
             let sum = 0.0f32
-            if t.kind == .Q8_0 {
-                sum = pk_dot_blocks(raw, x)
-            } else {
-                pk_dequantize(t.kind, raw, mut row)
-                for j in 0..row.len() { sum += row[j] * x[j] }
-            }
+            for j in 0..row.len() { sum += row[j] * x[j] }
             part[i] = if bias.is_empty() { sum } else { sum + bias[at] }
         }
     }
+}
+
+/// A weight matrix times one vector, plus `bias` when there is one.
+pub fn pk_project(file: [u8], t: ParakeetTensor, x: [f32], bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(t.rows, 0.0f32)
+    pk_project_into(file, t, x, bias, mut out)
     out
 }
 
@@ -118,10 +128,11 @@ pub fn pk_decode(file: [u8], d: ParakeetDecoder, durations: [u64], burst: u64, f
     let tokens: Vec<u64> = []
     let at = ParakeetCursor { frame: 0, emitted: 0 }
     let mixed = Vec.filled<f32>(width, 0.0f32)
+    let scores = Vec.filled<f32>(d.logits.weight.rows, 0.0f32)
     while at.frame < count {
         if abort.load(.Acquire) { fail ParakeetError.Cancelled }
         for i in 0..width { mixed[i] = std.num.max(frames[at.frame * width + i] + said[i], 0.0f32) }
-        let scores = pk_project(file, d.logits.weight, mixed, biases.logits)
+        pk_project_into(file, d.logits.weight, mixed, biases.logits, mut scores)
         let token = pk_largest(scores[..blank + 1])
         let duration = durations[pk_largest(scores[blank + 1..])]
         if token != blank {

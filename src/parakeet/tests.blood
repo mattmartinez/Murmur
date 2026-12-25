@@ -488,10 +488,10 @@ test "a whole tiny model encodes, decodes and stops when asked" {
 }
 
 test "parakeet weights keep their values on the way to the card" {
-    let packed = pk_word_blocks(pk_hex(PK_GGML_BLOCK))
-    assert packed.len() == 36
-    assert packed[0..2] == pk_hex("161e")
-    assert packed[4..36] == pk_hex(PK_GGML_BLOCK)[2..34]
+    assert pk_ptx().contains(".visible .entry pad_q8(")
+    assert pk_ptx().contains(".visible .entry wide_q8(")
+    assert pk_ptx().contains(".visible .entry wide4_q8(")
+    assert pk_ptx().contains(".visible .entry bias_pair(")
     assert pk_half_bytes([1.0f32, -2.0f32]) == pk_hex("003c00c0")
     assert pk_float_bytes([1.0f32]) == pk_hex("0000803f")
     let taps = pk_turn_taps(pk_wobble(18, 1))
