@@ -219,6 +219,14 @@ test "a timed window ends at its last pair of stamps" {
     assert settled(1000, [1000, 5, 6]) == (3, WINDOW_FRAMES)
 }
 
+test "the part of a window to encode ends a little after the sound" {
+    assert frames_to_encode(10) == 192
+    assert frames_to_encode(560) == 352
+    assert frames_to_encode(561) == 352
+    assert frames_to_encode(3000) >= 1500
+    for sound in 0..3000 { assert frames_to_encode(sound) % 32 == 0 && frames_to_encode(sound) >= sound / 2 + 64 }
+}
+
 test "matrix products match a plain sum at awkward sizes" {
     provide { std.tasks.PoolTasks } {
         for (n, m, k) in [(1u64, 1u64, 64u64), (7, 17, 96), (13, 48, 32), (130, 33, 512)] {

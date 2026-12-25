@@ -45,6 +45,7 @@ pub struct CudaApi {
     memory_fill: u64
     host_alloc: u64
     host_free: u64
+    duplicate: u64
     upload: u64
     download: u64
     module_load: u64
@@ -67,6 +68,8 @@ priv const FEW: u64 = 8
 priv const TEXT_CAP: u64 = 256
 priv const PARAM_PAGE: u64 = 4096
 priv const PARAM_HEADER: u64 = 64
+/// Video memory that stays free for other programs when the silent window asks for its share.
+priv const SPARE_MEMORY: u64 = 536870912
 
 /// Loads the driver, or returns `.None` on a machine without one.
 pub fn CudaApi.open() -> Option<CudaApi> needs { CudaOs } { CudaApi.open_library(c"libcuda.so.1") }
@@ -92,6 +95,7 @@ pub fn CudaApi.open_library(name: std.ffi.CStr) -> Option<CudaApi> needs { CudaO
         memory_fill: CudaOs.sym(lib, c"cuMemsetD8_v2"),
         host_alloc: CudaOs.sym(lib, c"cuMemAllocHost_v2"),
         host_free: CudaOs.sym(lib, c"cuMemFreeHost"),
+        duplicate: CudaOs.sym(lib, c"cuMemcpyDtoD_v2"),
         upload: CudaOs.sym(lib, c"cuMemcpyHtoD_v2"),
         download: CudaOs.sym(lib, c"cuMemcpyDtoH_v2"),
         module_load: CudaOs.sym(lib, c"cuModuleLoadDataEx"),
@@ -107,11 +111,11 @@ pub fn CudaApi.open_library(name: std.ffi.CStr) -> Option<CudaApi> needs { CudaO
 }
 
 priv fn CudaApi.is_complete(api: CudaApi) -> bool {
-    let entries: [u64; 22] = [
+    let entries: [u64; 23] = [
         api.init, api.device_count, api.device_get, api.device_name, api.device_bus, api.device_attribute,
         api.context_retain, api.context_release, api.context_use, api.context_wait, api.memory_info,
-        api.memory_alloc, api.memory_free, api.memory_fill, api.host_alloc, api.host_free, api.upload,
-        api.download, api.module_load, api.module_unload, api.module_kernel, api.launch,
+        api.memory_alloc, api.memory_free, api.memory_fill, api.host_alloc, api.host_free, api.duplicate,
+        api.upload, api.download, api.module_load, api.module_unload, api.module_kernel, api.launch,
     ]
     for entry in entries { if entry == 0 { return false } }
     true
@@ -218,11 +222,13 @@ pub linear struct WhisperCuda {
     params: u64
     weights: u64
     buffers: Buffers
+    /// The keys and values of a silent window, layer after layer, or 0 when there is no room for them.
+    silence: u64
     parts: WhisperParts<CudaTensor>
     shape: Hparams
 }
 
-priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
 
 priv fn Buffers.plan(h: Hparams) -> Buffers {
     let frames = h.n_audio_ctx
@@ -367,6 +373,7 @@ pub fn WhisperCuda.open(api: CudaApi, card: CudaCard, file: [u8], model: Whisper
         params: 0,
         weights: 0,
         buffers: Buffers {},
+        silence: 0,
         parts: parts.map(|t| CudaTensor.plan(t, offsets.get(t.at) ?? 0)),
         shape: model.hparams.clone(),
     }
@@ -427,9 +434,10 @@ priv fn WhisperCuda.kernel(net: WhisperCuda, name: std.ffi.CStr) -> u64 needs { 
 }
 
 pub fn WhisperCuda.close(move net: WhisperCuda) needs { CudaOs } {
-    let WhisperCuda { api, device, context, module, params, weights, buffers, .. } = move net
+    let WhisperCuda { api, device, context, module, params, weights, buffers, silence, .. } = move net
     let _ = CudaOs.call_one(api.context_use, context)
     let _ = CudaOs.call(api.context_wait)
+    if silence != 0 { let _ = CudaOs.call_one(api.memory_free, silence) }
     if weights != 0 { let _ = CudaOs.call_one(api.memory_free, weights) }
     if buffers.base != 0 { let _ = CudaOs.call_one(api.memory_free, buffers.base) }
     if params != 0 { let _ = CudaOs.call_one(api.host_free, params) }
@@ -590,14 +598,78 @@ priv fn WhisperCuda.feed_forward(net: WhisperCuda, m: Mlp<CudaTensor>, n: u64) n
     net.apply(m.down.weight, m.down.bias.at, b.wide, n, b.hidden, b.hidden, 0)?
 }
 
-/// Encodes one window of `2 * n_audio_ctx` frames and keeps the keys and values the decoder needs.
-pub fn WhisperCuda.encode(net: WhisperCuda, mel: [f32], abort: AbortFlag) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+/// Where the silent part of a window comes from.
+@derive(Copy)
+priv enum Silence {
+    /// The whole window is encoded.
+    Heard,
+    /// The part after the sound comes from this address.
+    Known { at: u64 },
+    /// This window becomes the silent window at this address.
+    Learned { at: u64 },
+}
+
+/// Bytes that the keys and the values of one layer take for a whole window.
+priv fn WhisperCuda.window_bytes(net: WhisperCuda) -> (u64, u64) {
+    let state = net.shape.n_audio_state * 2
+    (net.shape.n_audio_ctx * state, round_up(net.shape.n_audio_ctx, QUANT_BLOCK) * state)
+}
+
+priv fn WhisperCuda.duplicate(net: WhisperCuda, to: u64, from: u64, bytes: u64) needs { CudaOs } fails { SpeechError } {
+    expect("cuMemcpyDtoD", CudaOs.call_three(net.api.duplicate, to, from, bytes))?
+}
+
+/// Writes the keys and values of a whole window whose first `frames` frames are in `normed`. `layer` counts the encoder's
+/// layers and then the decoder's.
+priv fn WhisperCuda.listen(net: WhisperCuda, a: Attention<CudaTensor>, frames: u64, key: u64, value_t: u64, layer: u64, silence: Silence) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let (key_bytes, value_bytes) = net.window_bytes()
+    let skip = layer * (key_bytes + value_bytes)
+    if silence is .Known { at } {
+        net.duplicate(key, at + skip, key_bytes)?
+        net.duplicate(value_t, at + skip + key_bytes, value_bytes)?
+    }
+    net.keys_values(a, net.buffers.normed, frames, key, value_t, round_up(net.shape.n_audio_ctx, QUANT_BLOCK) * 2)?
+    if silence is .Learned { at } {
+        net.duplicate(at + skip, key, key_bytes)?
+        net.duplicate(at + skip + key_bytes, value_t, value_bytes)?
+    }
+}
+
+/// Encodes a window with sound in its first `heard` frames of 20 ms, and keeps the keys and values the decoder needs.
+/// Every layer still sees a whole window, because the silent rest is known already.
+pub fn WhisperCuda.encode(net: WhisperCuda, mel: [f32], heard: u64, abort: AbortFlag) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let whole = net.silence == 0 || heard >= net.shape.n_audio_ctx
+    net.run_encoder(mel, if whole { net.shape.n_audio_ctx } else { heard }, if whole { .Heard } else { .Known { at: net.silence } }, abort)?
+}
+
+/// Encodes `mel`, which is silent after its start, and remembers what every layer makes of the silence. Returns false,
+/// and leaves later windows to be encoded whole, when the card has no room for it.
+pub fn WhisperCuda.learn_silence(mut net: WhisperCuda, mel: [f32], abort: AbortFlag) -> bool needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    net.enter()?
+    let (key_bytes, value_bytes) = net.window_bytes()
+    let size = (net.parts.encoder.len() + net.parts.decoder.len()) * (key_bytes + value_bytes)
+    let free: [u64; 1] = [0]
+    let total: [u64; 1] = [0]
+    let at: [u64; 1] = [0]
+    if CudaOs.read_memory(net.api.memory_info, mut free, mut total) != 0 || free[0] < size + SPARE_MEMORY { return false }
+    if CudaOs.read_word_of(net.api.memory_alloc, mut at, size) != 0 { return false }
+    let learned = try net.run_encoder(mel, net.shape.n_audio_ctx, .Learned { at: at[0] }, abort)
+    if learned is .Err(err) {
+        let _ = CudaOs.call(net.api.context_wait)
+        let _ = CudaOs.call_one(net.api.memory_free, at[0])
+        fail err
+    }
+    net.silence = at[0]
+    true
+}
+
+priv fn WhisperCuda.run_encoder(net: WhisperCuda, mel: [f32], frames: u64, silence: Silence, abort: AbortFlag) needs { CudaOs, std.Unsafe } fails { SpeechError } {
     net.enter()?
     let h = net.shape
     let b = net.buffers
-    let frames = h.n_audio_ctx
     let state = h.n_audio_state
-    let halves = half_bytes(mel)
+    // The convolution also looks at the frame after the last one.
+    let halves = half_bytes(mel[..std.num.min(mel.len(), (frames * 2 + 1) * h.n_mels)])
     expect("cuMemcpyHtoD", CudaOs.upload(net.api.upload, b.mel + h.n_mels * 2, halves, halves.len()))?
     net.multiply(Product {
         x: b.mel, x_stride: h.n_mels * 2, w: net.parts.conv1.weight.at, w_stride: h.n_mels * 6,
@@ -609,12 +681,15 @@ pub fn WhisperCuda.encode(net: WhisperCuda, mel: [f32], abort: AbortFlag) needs 
         out: b.hidden, out_stride: state * 4, n: frames, m: state, k: state * 3,
         bias: net.parts.conv2.bias.at, residual: net.parts.encoder_positions.at, flags: OUT_GELU,
     })?
-    let stride = round_up(frames, QUANT_BLOCK) * 2
-    let memory = Memory { key: b.key, value_t: b.value_t, stride, seen: frames, causal: false, past: 0, heads: h.n_audio_head }
-    for i in 0..net.parts.encoder.len() {
+    let memory = Memory {
+        key: b.key, value_t: b.value_t, stride: round_up(h.n_audio_ctx, QUANT_BLOCK) * 2, seen: h.n_audio_ctx,
+        causal: false, past: 0, heads: h.n_audio_head,
+    }
+    let layers = net.parts.encoder.len()
+    for i in 0..layers {
         let block = net.parts.encoder[i]
         net.normalize(block.attention.norm, b.hidden, b.normed, frames)?
-        net.keys_values(block.attention, b.normed, frames, b.key, b.value_t, stride)?
+        net.listen(block.attention, frames, b.key, b.value_t, i, silence)?
         net.attend(block.attention, b.normed, frames, memory)?
         net.feed_forward(block.mlp, frames)?
         if i % 4 == 3 {
@@ -623,10 +698,9 @@ pub fn WhisperCuda.encode(net: WhisperCuda, mel: [f32], abort: AbortFlag) needs 
         }
     }
     net.normalize(net.parts.encoder_norm, b.hidden, b.normed, frames)?
+    let (key_bytes, value_bytes) = net.window_bytes()
     for i in 0..net.parts.decoder.len() {
-        let key = b.cross_key + i * frames * state * 2
-        let value_t = b.cross_value_t + i * stride * state
-        net.keys_values(net.parts.decoder[i].cross, b.normed, frames, key, value_t, stride)?
+        net.listen(net.parts.decoder[i].cross, frames, b.cross_key + i * key_bytes, b.cross_value_t + i * value_bytes, layers + i, silence)?
     }
     net.wait()?
 }

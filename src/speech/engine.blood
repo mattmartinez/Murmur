@@ -366,6 +366,13 @@ priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechMo
     match move opened {
         .Ok(whisper) => {
             w.gpu = if whisper.on_gpu() { (place ?? 0).to_i32() } else { -1 }
+            if whisper.on_gpu() {
+                match try whisper.learn_silence(hum(), port.closing) {
+                    .Ok(true) => (),
+                    .Ok(false) => log("no room to remember silence, so short dictations take longer"),
+                    .Err(err) => log("cannot learn silence: ${err.message()}"),
+                }
+            }
             w.keep(.Whisper { model: move whisper })
             w.loaded = .Some(model.clone())
             log("model ready in ${since(start)} ms")

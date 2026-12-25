@@ -31,6 +31,12 @@ priv const SILENCE_CONFIDENCE: f32 = -1.0f32
 priv const FRAMES_PER_STAMP: u64 = 2
 priv const LATEST_FIRST_STAMP: u64 = 50
 priv const LOOP_TOKENS: u64 = 32
+/// Silence that is still encoded after the sound, in encoder frames of 20 ms.
+priv const QUIET_FRAMES: u64 = 64
+/// The silent window starts with a three second hum, so shorter sounds are encoded with some of their own silence.
+priv const LEAST_FRAMES: u64 = 192
+/// Work grows in steps of this many frames.
+priv const FRAME_STEP: u64 = 32
 priv const LONGEST_LOOP: u64 = 8
 
 priv fn silence(mut logits: [f32], from: u64, to: u64) { for i in from..to { logits[i] = std.f32.NEG_INFINITY } }
@@ -135,6 +141,17 @@ pub fn Whisper.open(move map: std.ReadMap, api: Option<CudaApi>, card: Option<Cu
 
 pub fn Whisper.on_gpu(w: Whisper) -> bool { w.cuda.is_some() }
 
+/// Learns how silence looks to the model from `pcm`, which must be shorter than four seconds. After that, only the part of a
+/// window with sound in it is encoded. Returns false when there is no room for it.
+pub fn Whisper.learn_silence(mut w: Whisper, pcm: [f32], abort: AbortFlag) -> bool needs { SpeechHost } fails { SpeechError } {
+    let mel = log_mel(pcm, w.file.filters)
+    let taken = std.mem.replace(mut w.cuda, .None)
+    let .Some(net) = move taken else { return false }
+    let learned = try net.learn_silence(mel.window(0), abort)
+    if std.mem.replace(mut w.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+    learned?
+}
+
 pub fn Whisper.close(move w: Whisper) needs { SpeechHost } {
     let Whisper { map, cuda, .. } = move w
     if move cuda is .Some(net) { net.close() }
@@ -156,8 +173,14 @@ priv fn Whisper.feed(mut w: Whisper, tokens: [u64], past: u64) needs { SpeechHos
     else { w.cpu.decode(w.map.view_of(), w.parts, w.file.hparams, move embedded, past) }
 }
 
-priv fn Whisper.encode(mut w: Whisper, mel: [f32], abort: AbortFlag) needs { SpeechHost } fails { SpeechError } {
-    if w.cuda is .Some(net) { net.encode(mel, abort)? }
+/// How many encoder frames to encode when the first `sound` mel frames of a window may hold sound.
+pub fn frames_to_encode(sound: u64) -> u64 {
+    round_up(std.num.max(sound / 2 + QUIET_FRAMES, LEAST_FRAMES), FRAME_STEP)
+}
+
+/// Encodes one window with sound in its first `sound` mel frames and silence after them.
+priv fn Whisper.encode(mut w: Whisper, mel: [f32], sound: u64, abort: AbortFlag) needs { SpeechHost } fails { SpeechError } {
+    if w.cuda is .Some(net) { net.encode(mel, frames_to_encode(sound), abort)? }
     else { w.cpu.encode(w.map.view_of(), w.parts, w.file.hparams, mel, abort)? }
 }
 
@@ -258,7 +281,7 @@ pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], prompt: str, lang: str, ab
     let seek: u64 = 0
     while seek + SHORTEST_FRAMES < total {
         if abort.is_set() { fail SpeechError.Cancelled }
-        w.encode(mel.window(seek), abort)?
+        w.encode(mel.window(seek), total - seek, abort)?
         let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(mut logits)? }
         language = .Some(spoken_in)
         let window = w.decode_window(history, spoken_in, timed, abort, mut logits)?
