@@ -33,9 +33,10 @@ blood test
 echo "==> Omarchy adapters"
 tools/test-omarchy.sh
 echo "==> blood lint"
-findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | startswith("murmur.")) | "\(.def_name): \(.rule): \(.message)"')
-if [ -n "$findings" ]; then
-	echo "$findings"
+lint_failed=
+findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | startswith("murmur.")) | "\(.def_name): \(.rule): \(.message)"') || lint_failed=1
+if [ -n "$findings$lint_failed" ]; then
+	echo "${findings:-blood lint failed. Run it to see why.}"
 	exit 1
 fi
 echo "ok: lint"

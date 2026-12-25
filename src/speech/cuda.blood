@@ -2,8 +2,9 @@
 namespace murmur
 
 pub shareable extern service CudaOs {
-    fn open(name: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> = "dlopen"
-    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "dlsym"
+    fn open(name: std.ffi.CStr, flags: i32) -> Option<std.ffi.MutPtr<u8>> = "dlopen"
+    /// A function's address, or 0 when the library lacks it.
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> u64 = "dlsym"
     fn close(handle: std.ffi.MutPtr<u8>) -> i32 = "dlclose"
     @indirect fn call(fp: u64) -> i32
     @indirect fn call_one(fp: u64, a: u64) -> i32
@@ -68,33 +69,35 @@ priv const PARAM_PAGE: u64 = 4096
 priv const PARAM_HEADER: u64 = 64
 
 /// Loads the driver, or returns `.None` on a machine without one.
-pub fn CudaApi.open() -> Option<CudaApi> needs { CudaOs } {
-    let lib = CudaOs.open(c"libcuda.so.1", RTLD_NOW)
-    if lib.is_null() { return .None }
+pub fn CudaApi.open() -> Option<CudaApi> needs { CudaOs } { CudaApi.open_library(c"libcuda.so.1") }
+
+/// Takes the library's name so that tests can ask for one that is missing.
+pub fn CudaApi.open_library(name: std.ffi.CStr) -> Option<CudaApi> needs { CudaOs } {
+    let .Some(lib) = CudaOs.open(name, RTLD_NOW) else { return .None }
     let api = CudaApi {
         lib,
-        init: CudaOs.sym(lib, c"cuInit").raw(),
-        device_count: CudaOs.sym(lib, c"cuDeviceGetCount").raw(),
-        device_get: CudaOs.sym(lib, c"cuDeviceGet").raw(),
-        device_name: CudaOs.sym(lib, c"cuDeviceGetName").raw(),
-        device_bus: CudaOs.sym(lib, c"cuDeviceGetPCIBusId").raw(),
-        device_attribute: CudaOs.sym(lib, c"cuDeviceGetAttribute").raw(),
-        context_retain: CudaOs.sym(lib, c"cuDevicePrimaryCtxRetain").raw(),
-        context_release: CudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2").raw(),
-        context_use: CudaOs.sym(lib, c"cuCtxSetCurrent").raw(),
-        context_wait: CudaOs.sym(lib, c"cuCtxSynchronize").raw(),
-        memory_info: CudaOs.sym(lib, c"cuMemGetInfo_v2").raw(),
-        memory_alloc: CudaOs.sym(lib, c"cuMemAlloc_v2").raw(),
-        memory_free: CudaOs.sym(lib, c"cuMemFree_v2").raw(),
-        memory_fill: CudaOs.sym(lib, c"cuMemsetD8_v2").raw(),
-        host_alloc: CudaOs.sym(lib, c"cuMemAllocHost_v2").raw(),
-        host_free: CudaOs.sym(lib, c"cuMemFreeHost").raw(),
-        upload: CudaOs.sym(lib, c"cuMemcpyHtoD_v2").raw(),
-        download: CudaOs.sym(lib, c"cuMemcpyDtoH_v2").raw(),
-        module_load: CudaOs.sym(lib, c"cuModuleLoadDataEx").raw(),
-        module_unload: CudaOs.sym(lib, c"cuModuleUnload").raw(),
-        module_kernel: CudaOs.sym(lib, c"cuModuleGetFunction").raw(),
-        launch: CudaOs.sym(lib, c"cuLaunchKernel").raw(),
+        init: CudaOs.sym(lib, c"cuInit"),
+        device_count: CudaOs.sym(lib, c"cuDeviceGetCount"),
+        device_get: CudaOs.sym(lib, c"cuDeviceGet"),
+        device_name: CudaOs.sym(lib, c"cuDeviceGetName"),
+        device_bus: CudaOs.sym(lib, c"cuDeviceGetPCIBusId"),
+        device_attribute: CudaOs.sym(lib, c"cuDeviceGetAttribute"),
+        context_retain: CudaOs.sym(lib, c"cuDevicePrimaryCtxRetain"),
+        context_release: CudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2"),
+        context_use: CudaOs.sym(lib, c"cuCtxSetCurrent"),
+        context_wait: CudaOs.sym(lib, c"cuCtxSynchronize"),
+        memory_info: CudaOs.sym(lib, c"cuMemGetInfo_v2"),
+        memory_alloc: CudaOs.sym(lib, c"cuMemAlloc_v2"),
+        memory_free: CudaOs.sym(lib, c"cuMemFree_v2"),
+        memory_fill: CudaOs.sym(lib, c"cuMemsetD8_v2"),
+        host_alloc: CudaOs.sym(lib, c"cuMemAllocHost_v2"),
+        host_free: CudaOs.sym(lib, c"cuMemFreeHost"),
+        upload: CudaOs.sym(lib, c"cuMemcpyHtoD_v2"),
+        download: CudaOs.sym(lib, c"cuMemcpyDtoH_v2"),
+        module_load: CudaOs.sym(lib, c"cuModuleLoadDataEx"),
+        module_unload: CudaOs.sym(lib, c"cuModuleUnload"),
+        module_kernel: CudaOs.sym(lib, c"cuModuleGetFunction"),
+        launch: CudaOs.sym(lib, c"cuLaunchKernel"),
     }
     if !api.is_complete() || CudaOs.call_one(api.init, 0) != 0 {
         api.close()

@@ -37,7 +37,7 @@ until_logged() {
 	cat "$dir/log" >&2
 	exit 1
 }
-until_logged "engine warm" 1
+until_logged "model answered" 1
 "$MURMUR" status
 
 for ((run = 1; run <= runs; run++)); do

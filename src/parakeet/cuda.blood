@@ -2,8 +2,9 @@
 namespace murmur
 
 pub shareable extern service ParakeetCudaOs {
-    fn open(name: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> = "dlopen"
-    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "dlsym"
+    fn open(name: std.ffi.CStr, flags: i32) -> Option<std.ffi.MutPtr<u8>> = "dlopen"
+    /// A function's address, or 0 when the library lacks it.
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> u64 = "dlsym"
     fn close(handle: std.ffi.MutPtr<u8>) -> i32 = "dlclose"
     @indirect fn call(fp: u64) -> i32
     @indirect fn call_one(fp: u64, a: u64) -> i32
@@ -72,33 +73,35 @@ priv const PK_FIRST_CAPACITY: u64 = 512
 priv const PK_WAIT_BLOCKS: u64 = 4
 
 /// Loads the driver, or returns `.None` on a machine without one.
-pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs } {
-    let lib = ParakeetCudaOs.open(c"libcuda.so.1", PK_RTLD_NOW)
-    if lib.is_null() { return .None }
+pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs } { ParakeetCudaApi.open_library(c"libcuda.so.1") }
+
+/// Takes the library's name so that tests can ask for one that is missing.
+pub fn ParakeetCudaApi.open_library(name: std.ffi.CStr) -> Option<ParakeetCudaApi> needs { ParakeetCudaOs } {
+    let .Some(lib) = ParakeetCudaOs.open(name, PK_RTLD_NOW) else { return .None }
     let api = ParakeetCudaApi {
         lib,
-        init: ParakeetCudaOs.sym(lib, c"cuInit").raw(),
-        device_count: ParakeetCudaOs.sym(lib, c"cuDeviceGetCount").raw(),
-        device_get: ParakeetCudaOs.sym(lib, c"cuDeviceGet").raw(),
-        device_name: ParakeetCudaOs.sym(lib, c"cuDeviceGetName").raw(),
-        device_bus: ParakeetCudaOs.sym(lib, c"cuDeviceGetPCIBusId").raw(),
-        device_attribute: ParakeetCudaOs.sym(lib, c"cuDeviceGetAttribute").raw(),
-        context_retain: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRetain").raw(),
-        context_release: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2").raw(),
-        context_use: ParakeetCudaOs.sym(lib, c"cuCtxSetCurrent").raw(),
-        context_wait: ParakeetCudaOs.sym(lib, c"cuCtxSynchronize").raw(),
-        memory_info: ParakeetCudaOs.sym(lib, c"cuMemGetInfo_v2").raw(),
-        memory_alloc: ParakeetCudaOs.sym(lib, c"cuMemAlloc_v2").raw(),
-        memory_free: ParakeetCudaOs.sym(lib, c"cuMemFree_v2").raw(),
-        memory_fill: ParakeetCudaOs.sym(lib, c"cuMemsetD8_v2").raw(),
-        host_alloc: ParakeetCudaOs.sym(lib, c"cuMemAllocHost_v2").raw(),
-        host_free: ParakeetCudaOs.sym(lib, c"cuMemFreeHost").raw(),
-        upload: ParakeetCudaOs.sym(lib, c"cuMemcpyHtoD_v2").raw(),
-        download: ParakeetCudaOs.sym(lib, c"cuMemcpyDtoH_v2").raw(),
-        module_load: ParakeetCudaOs.sym(lib, c"cuModuleLoadDataEx").raw(),
-        module_unload: ParakeetCudaOs.sym(lib, c"cuModuleUnload").raw(),
-        module_kernel: ParakeetCudaOs.sym(lib, c"cuModuleGetFunction").raw(),
-        launch: ParakeetCudaOs.sym(lib, c"cuLaunchKernel").raw(),
+        init: ParakeetCudaOs.sym(lib, c"cuInit"),
+        device_count: ParakeetCudaOs.sym(lib, c"cuDeviceGetCount"),
+        device_get: ParakeetCudaOs.sym(lib, c"cuDeviceGet"),
+        device_name: ParakeetCudaOs.sym(lib, c"cuDeviceGetName"),
+        device_bus: ParakeetCudaOs.sym(lib, c"cuDeviceGetPCIBusId"),
+        device_attribute: ParakeetCudaOs.sym(lib, c"cuDeviceGetAttribute"),
+        context_retain: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRetain"),
+        context_release: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2"),
+        context_use: ParakeetCudaOs.sym(lib, c"cuCtxSetCurrent"),
+        context_wait: ParakeetCudaOs.sym(lib, c"cuCtxSynchronize"),
+        memory_info: ParakeetCudaOs.sym(lib, c"cuMemGetInfo_v2"),
+        memory_alloc: ParakeetCudaOs.sym(lib, c"cuMemAlloc_v2"),
+        memory_free: ParakeetCudaOs.sym(lib, c"cuMemFree_v2"),
+        memory_fill: ParakeetCudaOs.sym(lib, c"cuMemsetD8_v2"),
+        host_alloc: ParakeetCudaOs.sym(lib, c"cuMemAllocHost_v2"),
+        host_free: ParakeetCudaOs.sym(lib, c"cuMemFreeHost"),
+        upload: ParakeetCudaOs.sym(lib, c"cuMemcpyHtoD_v2"),
+        download: ParakeetCudaOs.sym(lib, c"cuMemcpyDtoH_v2"),
+        module_load: ParakeetCudaOs.sym(lib, c"cuModuleLoadDataEx"),
+        module_unload: ParakeetCudaOs.sym(lib, c"cuModuleUnload"),
+        module_kernel: ParakeetCudaOs.sym(lib, c"cuModuleGetFunction"),
+        launch: ParakeetCudaOs.sym(lib, c"cuLaunchKernel"),
     }
     if !api.is_complete() || ParakeetCudaOs.call_one(api.init, 0) != 0 {
         api.close()

@@ -498,3 +498,11 @@ test "parakeet weights keep their values on the way to the card" {
     assert taps[1] == pk_wobble(18, 1)[9]
     assert pk_turn_flat([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], 2, 3) == [1.0f32, 4.0f32, 2.0f32, 5.0f32, 3.0f32, 6.0f32]
 }
+
+test "Parakeet runs without the NVIDIA driver" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs } { assert ParakeetCudaApi.open_library(c"libmurmur-missing.so").is_none() } }
+}
+
+test "Parakeet turns down a library that lacks the driver's functions" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs } { assert ParakeetCudaApi.open_library(c"libc.so.6").is_none() } }
+}
