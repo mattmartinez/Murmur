@@ -8,6 +8,7 @@ priv const TAP_MS: f64 = 300.0
 /// The longest gap between the two taps that keep the microphone on.
 priv const DOUBLE_TAP_MS: f64 = 300.0
 priv const TAIL_MS: f64 = 220.0
+priv const TAIL_MIN_MS: f64 = 45.0
 priv const TAIL_QUIET_MS: f64 = 120.0
 priv const TAIL_MAX_MS: f64 = 450.0
 priv const TAIL_SPEECH_RMS: f64 = 0.012
@@ -25,8 +26,12 @@ priv const KEYS_UP_MS: f64 = 3000.0
 priv const SPEECH_PEAK: f64 = 0.003
 /// The 30 ms over which loudness is measured.
 priv const LEVEL_STEP: u64 = 480
-/// The 90 ms of quiet that end the last word.
+/// The 90 ms of quiet that end the last word after release.
 priv const WORD_GAP: u64 = 1440
+/// The 240 ms of quiet that start speculative transcription during listening.
+priv const PAUSE_GAP: u64 = 3840
+/// Half a second of audio before starting pause-ahead transcription during listening.
+priv const PAUSE_MIN_SAMPLES: u64 = 8000
 /// The 60 ms in which a voice shows its pitch.
 priv const PITCH_SPAN: u64 = 960
 /// One pitch period, from 400 Hz down to 70 Hz.
@@ -119,6 +124,14 @@ pub linear struct App {
     early: Early
     /// Audio below this level counts as quiet in the room of the current dictation.
     room: f64
+    /// Incremental loudness tracking for pause-ahead during listening.
+    level_at: u64
+    quiet_samples: u64
+    speech_peak: f64
+    room_floor: f64
+    early_checked: u64
+    /// Minimum post-release wait for this dictation, derived from PipeWire microphone latency.
+    ending_tail: f64
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
     pasting: bool
@@ -230,6 +243,12 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         focus_changed: false,
         early: .Waiting,
         room: TAIL_SPEECH_RMS,
+        level_at: 0,
+        quiet_samples: 0,
+        speech_peak: 0.0,
+        room_floor: TAIL_SPEECH_RMS,
+        early_checked: 0,
+        ending_tail: TAIL_MS,
         focus_settled: 0.0,
         pasting: false,
         keys_deadline: 0.0,
@@ -657,6 +676,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.opened = 0.0
     a.level = 0.0
     a.pcm.clear()
+    a.reset_pause_ahead()
     a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
@@ -740,8 +760,38 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.ended = now
     a.tail_speech = 0.0
     a.room = quiet_limit(a.pcm)
+    a.keep_or_drop_early()
     a.start_early()
+    a.ending_tail = tail_wait_ms(TailHint {
+        mic_latency: a.mic.latency_ms(),
+        slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
+        early_ready: a.early is .Done { .. },
+    })
     a.capsule.thinking = true
+}
+
+priv fn App.reset_pause_ahead(mut a: App) {
+    a.early = .Waiting
+    a.level_at = 0
+    a.quiet_samples = 0
+    a.speech_peak = 0.0
+    a.room_floor = TAIL_SPEECH_RMS
+    a.early_checked = 0
+    a.ending_tail = TAIL_MS
+}
+
+/// Drops an in-flight or finished pause-ahead run if speech arrived after it started.
+priv fn App.keep_or_drop_early(mut a: App) {
+    let samples = match a.early {
+        .Running { samples } | .Done { samples, .. } => samples,
+        .Waiting | .Failed => { return },
+    }
+    if samples < a.pcm.len() && has_voice(a.pcm[samples..], a.room) {
+        if a.early is .Running { .. } { a.speech.cancel() }
+        a.job = next_job(a.job)
+        a.early = .Waiting
+        a.early_checked = 0
+    }
 }
 
 /// The second of two quick taps of the hold key keeps the microphone on until the next press. Any other tap is dropped.
@@ -773,7 +823,7 @@ priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
     a.pcm = []
-    a.early = .Waiting
+    a.reset_pause_ahead()
     a.keys_deadline = 0.0
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
@@ -782,12 +832,79 @@ priv fn App.settle(mut a: App) needs { Platform } {
     a.tell_tray()
 }
 
-/// Whether the post-release tail has waited long enough for delayed Bluetooth and PipeWire audio.
-pub fn tail_done(ended: f64, last_speech: f64, now: f64) -> bool {
-    let elapsed = now - ended
-    if elapsed >= TAIL_MAX_MS { return true }
-    if elapsed < TAIL_MS { return false }
-    last_speech <= ended || now - last_speech >= TAIL_QUIET_MS
+/// Inputs that determine how long `.Ending` waits for late microphone audio.
+@derive(Copy)
+pub struct TailHint {
+    pub mic_latency: Option<f64> = .None
+    pub slow_open: bool = false
+    pub early_ready: bool = false
+}
+
+/// Minimum post-release tail wait in milliseconds, derived from PipeWire's reported microphone latency.
+pub fn tail_wait_ms(hint: TailHint) -> f64 {
+    if hint.slow_open { return TAIL_MS }
+    let .Some(lat) = hint.mic_latency else { return TAIL_MS }
+    let margin = if hint.early_ready { 25.0 } else { 40.0 }
+    std.f64.clamp(lat + margin, TAIL_MIN_MS, TAIL_MS)
+}
+
+/// How many milliseconds remain before the post-release tail finishes, or zero when it is done.
+pub fn tail_remaining_ms(ended: f64, last_speech: f64, min_tail: f64, now: f64) -> f64 {
+    let cap = ended + TAIL_MAX_MS - now
+    if cap <= 0.0 { return 0.0 }
+    let need = ended + min_tail - now
+    if last_speech > ended {
+        return std.f64.min(cap, std.f64.max(need, last_speech + TAIL_QUIET_MS - now))
+    }
+    std.f64.min(cap, std.f64.max(0.0, need))
+}
+
+/// Whether the post-release tail has waited long enough for delayed microphone audio.
+pub fn tail_done(ended: f64, last_speech: f64, min_tail: f64, now: f64) -> bool {
+    tail_remaining_ms(ended, last_speech, min_tail, now) <= 0.0
+}
+
+/// Updates incremental quiet/speech tracking from newly arrived 30 ms frames.
+priv fn App.track_loudness(mut a: App) {
+    while a.level_at + LEVEL_STEP <= a.pcm.len() {
+        let rms = loudest(a.pcm[a.level_at..a.level_at + LEVEL_STEP])
+        if rms > 0.0 { a.room_floor = std.f64.min(a.room_floor, rms) }
+        a.speech_peak = std.f64.max(a.speech_peak, rms)
+        let room = std.f64.max(SPEECH_PEAK, std.f64.min(TAIL_SPEECH_RMS, a.room_floor * 2.0))
+        if rms < room { a.quiet_samples += LEVEL_STEP } else { a.quiet_samples = 0 }
+        a.level_at += LEVEL_STEP
+    }
+}
+
+/// Runs speculative pause-ahead transcription during listening and resets it if voice returns.
+priv fn App.step_pause_ahead(mut a: App, now: f64) needs { Platform } {
+    a.track_loudness()
+    let active: Option<u64> = match a.early {
+        .Running { samples } | .Done { samples, .. } => .Some(samples),
+        .Waiting | .Failed => .None,
+    }
+    if active is .Some(samples) {
+        let from = std.num.max(samples, if a.early_checked > PITCH_SPAN { a.early_checked - PITCH_SPAN } else { 0 })
+        if a.pcm.len() >= from + PITCH_SPAN {
+            if has_voice(a.pcm[from..], a.room) {
+                debug("voice returned during listening, resetting pause-ahead")
+                if a.early is .Running { .. } { a.speech.cancel() }
+                a.job = next_job(a.job)
+                a.early = .Waiting
+                a.early_checked = 0
+            } else {
+                a.early_checked = a.pcm.len()
+            }
+        }
+    } else if a.early is .Failed && a.quiet_samples == 0 {
+        a.early = .Waiting
+    }
+    if !(a.early is .Waiting) || !a.engine_warm || a.pcm.len() < PAUSE_MIN_SAMPLES || a.speech_peak < SPEECH_PEAK || a.quiet_samples < PAUSE_GAP { return }
+    a.room = std.f64.max(SPEECH_PEAK, std.f64.min(TAIL_SPEECH_RMS, a.room_floor * 2.0))
+    let samples = a.pcm.len()
+    a.early_checked = samples
+    debug("transcribing ahead at a pause ${(now - a.began).to_i64()} ms into listening")
+    a.early = if a.send_run() { .Running { samples } } else { .Failed }
 }
 
 /// Takes new samples and measures how loud they are.
@@ -806,7 +923,9 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.opened = now
         }
         let rms = std.f64.sqrt(sum / n.to_f64())
-        if a.phase is .Ending {
+        if a.phase is .Listening {
+            a.step_pause_ahead(now)
+        } else if a.phase is .Ending {
             if rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
             a.start_early()
         }
@@ -974,6 +1093,13 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             if job != a.job { return }
             if a.phase is .Transcribing { a.insert_transcript(raw_text) } else if a.early is .Running { samples } {
                 a.early = .Done { samples, text: move raw_text }
+                if a.phase is .Ending {
+                    a.ending_tail = tail_wait_ms(TailHint {
+                        mic_latency: a.mic.latency_ms(),
+                        slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
+                        early_ready: true,
+                    })
+                }
             }
         },
     }
@@ -1806,7 +1932,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.fail_dictation(if a.pcm.is_empty() { "No microphone" } else { "The microphone stopped" })
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
-        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
+        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, a.ending_tail, now) {
             a.transcribe()
         }
     }
@@ -1828,7 +1954,11 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
 pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
     let sooner: f64 = 1.0e12
-    if a.phase is .Listening | .Ending { sooner = 16.0 }
+    if a.phase is .Listening { sooner = 16.0 }
+    if a.phase is .Ending {
+        let left = tail_remaining_ms(a.ended, a.tail_speech, a.ending_tail, now)
+        sooner = std.f64.min(16.0, std.f64.max(1.0, left))
+    }
     if a.phase is .Typing { sooner = if a.keys_deadline > 0.0 { 5.0 } else { 3.0 } }
     if a.rec_open {
         let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }

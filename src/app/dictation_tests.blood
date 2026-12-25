@@ -262,6 +262,34 @@ priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "cancelled" })
     assert r.a.phase is .Idle
     assert r.a.said == "Second"
+    let _ = r.sent()
+
+    // A 240 ms pause during listening starts transcribing before key release, and restarts if speech resumes.
+    r.a.engine_warm = true
+    r.a.pcm.clear()
+    r.a.opened = now_ms() - 1000.0
+    let speech = square_wave(4800, 0.0005)
+    speech.append_move(square_wave(8160, 0.006))
+    speech.append_move(square_wave(3840, 0.0005))
+    r.listen_for(1200.0, move speech)
+    assert r.sent() == [17600]
+    let first_pause = r.a.job
+    r.a.on_speech_event(.Text { job: first_pause, ms: 1, text: "first part" })
+    assert r.a.phase is .Listening
+    // More voice cancels the pause-ahead result and starts a fresh run at the next pause.
+    let more = square_wave(4800, 0.006)
+    more.append_move(square_wave(3840, 0.0005))
+    r.listen_for(1800.0, move more)
+    assert r.sent() == [25440]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "full sentence" })
+    r.a.accept()
+    assert r.a.phase is .Ending
+    assert r.sent() == []
+    r.a.transcribe()
+    assert r.sent() == []
+    assert r.a.said == "Full sentence"
+    assert r.a.phase is .Typing
+    r.a.cancel()
     r.close()
 }
 
