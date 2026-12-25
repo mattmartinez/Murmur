@@ -1105,6 +1105,18 @@ pub fn Wayland.type_step(mut w: Wayland) -> bool needs { std.sys.Clock, std.sys.
     true
 }
 
+pub fn Wayland.is_typing(w: Wayland) -> bool { w.typist.is_some() }
+
+/// Stops an in-progress typing run if keys remain unsent, or lets post-settle ticks finish silently.
+pub fn Wayland.type_cut(mut w: Wayland) -> TypeCut needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let state = match w.typist {
+        .Some(t) => t.cut(),
+        .None => .Finished,
+    }
+    if !(state is .Finished) { w.type_stop() }
+    state
+}
+
 pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
     let taken = std.mem.replace(mut w.typist, .None)
     if w.virtual_keyboard == 0 { return }

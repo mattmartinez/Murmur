@@ -118,6 +118,16 @@ pub linear struct App {
     fetch_seen: u64
     fetch_checking: bool
     said: str
+    /// Exact text currently queued into the virtual keyboard (includes trailing space and any carried prefix).
+    typing_text: str
+    /// Previous dictation job still running in the speech worker during a back-to-back dictation, or 0.
+    bg_job: i32
+    /// True when the current dictation finished ending while `bg_job` is still running.
+    waiting_bg: bool
+    /// True when focus moved away from the window that owned `bg_job` or `queued_text`.
+    bg_focus_changed: bool
+    /// Formatted transcripts (each ending in a space) from back-to-back dictations waiting to type.
+    queued_text: Vec<str>
     /// The window that had focus last, as Hyprland names it.
     active: str
     focus_changed: bool
@@ -241,6 +251,11 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         fetch_seen: 0,
         fetch_checking: false,
         said: "",
+        typing_text: "",
+        bg_job: 0,
+        waiting_bg: false,
+        bg_focus_changed: false,
+        queued_text: [],
         active: "",
         focus_changed: false,
         early: .Waiting,
@@ -647,6 +662,11 @@ priv fn App.report_error(mut a: App, text: str) needs { Platform } {
 /// Why a dictation cannot begin now, or nothing when it can.
 priv fn App.blocker(mut a: App) -> Option<str> needs { Platform } {
     if !(a.phase is .Idle) { return .Some("busy") }
+    a.hardware_blocker()
+}
+
+/// Hardware and model readiness check shared by idle commands and back-to-back listening.
+priv fn App.hardware_blocker(mut a: App) -> Option<str> needs { Platform } {
     if a.gpus.is_empty() { return .Some("detecting hardware") }
     if a.need_model() { return .None }
     let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
@@ -663,16 +683,86 @@ priv fn App.start_capsule(mut a: App, trigger: Trigger, move capsule: Capsule) n
     }
 }
 
+priv fn App.carry_ending(mut a: App) needs { Platform } {
+    a.mic.stop()
+    let early = std.mem.replace(mut a.early, .Waiting)
+    let handled = match move early {
+        .Done { samples, text } => {
+            if !has_voice(a.pcm[samples..], a.room) {
+                a.store_background_text(text, a.focus_changed)
+                true
+            } else { false }
+        },
+        .Running { samples } => {
+            if !has_voice(a.pcm[samples..], a.room) {
+                a.bg_job = a.job
+                a.bg_focus_changed = a.focus_changed
+                true
+            } else { false }
+        },
+        _ => false,
+    }
+    if !handled && loudest(a.pcm) >= SPEECH_PEAK && a.send_run() {
+        a.bg_job = a.job
+        a.bg_focus_changed = a.focus_changed
+    }
+}
+
+priv fn App.carry_typing(mut a: App) needs { Platform } {
+    if a.keys_deadline > 0.0 {
+        a.keys_deadline = 0.0
+        a.keys_checked = false
+        if !a.typing_text.is_empty() { a.queued_text.push(a.typing_text.clone()) }
+    } else {
+        match a.way.type_cut() {
+            .Finished => (),
+            .UnsentPaste => if !a.typing_text.is_empty() { a.queued_text.push(a.typing_text.clone()) },
+            .Unsent { text } => if !text.is_empty() { a.queued_text.push(move text) },
+        }
+    }
+    a.typing_text = ""
+}
+
+/// Preserves an in-flight ending, transcription, or typing run when a back-to-back dictation begins.
+pub fn App.carry_over(mut a: App) needs { Platform } {
+    match a.phase {
+        .Idle | .Listening => (),
+        .Ending => a.carry_ending(),
+        .Transcribing => if !a.waiting_bg {
+            a.bg_job = a.job
+            a.bg_focus_changed = a.focus_changed
+        },
+        .Typing => a.carry_typing(),
+    }
+    a.waiting_bg = false
+    a.focus_changed = false
+    a.pcm.clear()
+    a.reset_pause_ahead()
+}
+
+/// Formats and saves a completed background transcript so it types with the next dictation.
+priv fn App.store_background_text(mut a: App, raw_text: str, focus_lost: bool) needs { Platform } {
+    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
+    if text.is_empty() { return }
+    a.failed = []
+    if a.settings.keep_history { a.remember(text) }
+    a.said = text.clone()
+    if !focus_lost && !a.bg_focus_changed { a.queued_text.push("$text ") }
+}
+
 priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
-    if a.blocker() is .Some(why) { return "error: $why\n" }
+    if a.hardware_blocker() is .Some(why) { return "error: $why\n" }
+    let carrying = !(a.phase is .Idle)
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
+    if carrying { a.carry_over() }
     if !a.mic.start(a.settings.mic) {
+        if carrying { a.settle() }
         a.report_error("No microphone")
         return "error: No microphone\n"
     }
-    debug("listening")
+    debug(if carrying { "listening (back-to-back)" } else { "listening" })
     a.phase = .Listening
     a.held = trigger is .Hold
     a.began = now_ms()
@@ -715,6 +805,7 @@ priv fn App.paste_last(mut a: App) -> str needs { Platform } {
     }
     debug("pasting the last dictation")
     a.said = move text
+    a.typing_text = "${a.said} "
     a.begin_without_mic()
     a.escape(true)
     a.type_said()
@@ -806,7 +897,33 @@ priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
     }
     debug("tap ignored")
     if a.held { a.tapped = now }
+    if a.resume_carried() { return }
     a.cancel()
+}
+
+/// Resumes a carried background dictation or queued transcript when a follow-up tap or silent clip ends.
+priv fn App.resume_carried(mut a: App) -> bool needs { Platform } {
+    if a.bg_job != 0 {
+        a.mic.stop()
+        a.pcm.clear()
+        a.reset_pause_ahead()
+        a.phase = .Transcribing
+        a.job = a.bg_job
+        a.bg_job = 0
+        a.waiting_bg = false
+        a.focus_changed = a.bg_focus_changed
+        a.capsule.thinking = true
+        return true
+    }
+    if !a.queued_text.is_empty() && !a.bg_focus_changed {
+        a.mic.stop()
+        a.pcm.clear()
+        a.reset_pause_ahead()
+        a.focus_changed = false
+        a.insert_transcript("")
+        return true
+    }
+    false
 }
 
 pub fn App.cancel(mut a: App) needs { Platform } {
@@ -816,8 +933,17 @@ pub fn App.cancel(mut a: App) needs { Platform } {
     a.speech.cancel()
     a.way.type_stop()
     a.job = next_job(a.job)
+    a.clear_carried()
     a.settle()
     a.leave_capsule()
+}
+
+priv fn App.clear_carried(mut a: App) {
+    a.bg_job = 0
+    a.waiting_bg = false
+    a.bg_focus_changed = false
+    a.queued_text.clear()
+    a.typing_text = ""
 }
 
 priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
@@ -903,7 +1029,7 @@ priv fn App.step_pause_ahead(mut a: App, now: f64) needs { Platform } {
     } else if a.early is .Failed && a.quiet_samples == 0 {
         a.early = .Waiting
     }
-    if !(a.early is .Waiting) || !a.engine_warm || a.pcm.len() < PAUSE_MIN_SAMPLES || a.speech_peak < SPEECH_PEAK || a.quiet_samples < PAUSE_GAP { return }
+    if !(a.early is .Waiting) || a.bg_job != 0 || !a.engine_warm || a.pcm.len() < PAUSE_MIN_SAMPLES || a.speech_peak < SPEECH_PEAK || a.quiet_samples < PAUSE_GAP { return }
     a.room = std.f64.max(SPEECH_PEAK, std.f64.min(TAIL_SPEECH_RMS, a.room_floor * 2.0))
     let samples = a.pcm.len()
     a.early_checked = samples
@@ -1002,7 +1128,7 @@ pub fn has_voice(late: [f32], room: f64) -> bool {
 /// Transcribes what is there once the last word is over, while late audio may still arrive.
 pub fn App.start_early(mut a: App) needs { Platform } {
     let samples = a.pcm.len()
-    if !(a.early is .Waiting) || samples < WORD_GAP { return }
+    if a.bg_job != 0 || !(a.early is .Waiting) || samples < WORD_GAP { return }
     if loudest(a.pcm[samples - WORD_GAP..]) >= a.room || loudest(a.pcm) < SPEECH_PEAK { return }
     debug("transcribing ${(now_ms() - a.ended).to_i64()} ms after the key came up")
     a.early = if a.send_run() { .Running { samples } } else { .Failed }
@@ -1030,8 +1156,16 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     let peak = loudest(a.pcm)
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
     if peak < SPEECH_PEAK {
+        if a.resume_carried() { return }
+        a.clear_carried()
         a.settle()
         a.notice(if a.opened == 0.0 { "No sound from the microphone yet" } else { "No speech heard" })
+        return
+    }
+    if a.bg_job != 0 {
+        a.phase = .Transcribing
+        a.waiting_bg = true
+        a.win_dirty = true
         return
     }
     if !a.take_early() { a.run_speech() }
@@ -1052,6 +1186,56 @@ priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     padded.reserve(SHORTEST - padded.len())
     while padded.len() < SHORTEST { padded.push(0.0) }
     a.speech.run(padded, prompt, a.settings.language, a.job)
+}
+
+/// Finishes a carried background job and kicks off any waiting follow-up dictation.
+priv fn App.finish_bg_job(mut a: App, text: Option<str>) needs { Platform } {
+    a.bg_job = 0
+    if text is .Some(raw) { a.store_background_text(raw, false) }
+    if a.waiting_bg {
+        a.waiting_bg = false
+        a.run_speech()
+    }
+}
+
+priv fn App.on_load_failed(mut a: App, request: i32) needs { Platform } {
+    if request != a.load_request { return }
+    a.engine_loaded = false
+    a.engine_warm = false
+    a.active_device = ""
+    let why = "The model did not load"
+    if a.bg_job != 0 { a.bg_job = 0 }
+    if a.waiting_bg {
+        a.waiting_bg = false
+        a.fail_dictation(why)
+        return
+    }
+    match a.phase {
+        // The run that follows loads the model again, with everything said until then.
+        .Listening | .Ending => { a.early = .Failed }
+        .Transcribing => a.fail_dictation(why),
+        .Idle | .Typing => a.report_error(why),
+    }
+}
+
+priv fn App.on_speech_text(mut a: App, job: i32, move raw_text: str) needs { Platform } {
+    if a.bg_job != 0 && job == a.bg_job {
+        a.finish_bg_job(.Some(move raw_text))
+        return
+    }
+    if job != a.job { return }
+    if a.phase is .Transcribing {
+        a.insert_transcript(raw_text)
+    } else if a.early is .Running { samples } {
+        a.early = .Done { samples, text: move raw_text }
+        if a.phase is .Ending {
+            a.ending_tail = tail_wait_ms(TailHint {
+                mic_latency: a.mic.latency_ms(),
+                slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
+                early_ready: true,
+            })
+        }
+    }
 }
 
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
@@ -1076,53 +1260,46 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             a.win_dirty = true
             a.tell_tray()
         },
-        .LoadFailed { request } => {
-            if request != a.load_request { return }
-            a.engine_loaded = false
-            a.engine_warm = false
-            a.active_device = ""
-            let why = "The model did not load"
-            match a.phase {
-                // The run that follows loads the model again, with everything said until then.
-                .Listening | .Ending => { a.early = .Failed }
-                .Transcribing => a.fail_dictation(why),
-                .Idle | .Typing => a.report_error(why),
-            }
-        },
+        .LoadFailed { request } => a.on_load_failed(request),
         .RunFailed { job, .. } => {
+            if a.bg_job != 0 && job == a.bg_job {
+                a.finish_bg_job(.None)
+                return
+            }
             if job != a.job { return }
             if a.phase is .Transcribing { a.fail_dictation("Transcription failed") } else { a.early = .Failed }
         },
-        .Text { job, text: raw_text, .. } => {
-            if job != a.job { return }
-            if a.phase is .Transcribing { a.insert_transcript(raw_text) } else if a.early is .Running { samples } {
-                a.early = .Done { samples, text: move raw_text }
-                if a.phase is .Ending {
-                    a.ending_tail = tail_wait_ms(TailHint {
-                        mic_latency: a.mic.latency_ms(),
-                        slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
-                        early_ready: true,
-                    })
-                }
-            }
-        },
+        .Text { job, text: raw_text, .. } => a.on_speech_text(job, move raw_text),
     }
 }
 
 pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
     let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
-    if text.is_empty() {
+    if !text.is_empty() {
+        a.failed = []
+        if a.settings.keep_history { a.remember(text) }
+        a.said = text.clone()
+    }
+    let queued = std.mem.replace(mut a.queued_text, [])
+    let full = ""
+    if !a.bg_focus_changed {
+        for part in queued { full.push(part) }
+    }
+    a.bg_focus_changed = false
+    if !text.is_empty() {
+        full.push(text)
+        full.push(" ")
+    }
+    if full.is_empty() {
         a.settle()
         a.notice("No speech heard")
         return
     }
-    a.failed = []
-    if a.settings.keep_history { a.remember(text) }
-    a.said = text.clone()
     if a.focus_changed {
         a.prevent_insertion()
         return
     }
+    a.typing_text = move full
     a.type_said()
 }
 
@@ -1140,7 +1317,8 @@ priv fn App.type_said(mut a: App) needs { Platform } {
 priv fn App.start_typing(mut a: App) needs { Platform } {
     a.keys_deadline = 0.0
     a.keys_checked = false
-    let text = "${a.said} "
+    let text = if a.typing_text.is_empty() { "${a.said} " } else { a.typing_text.clone() }
+    a.typing_text = text.clone()
     a.pasting = !a.settings.preserve_clipboard && a.copy_text(text) && a.way.type_paste()
     if a.pasting { return }
     let keys: Vec<u32> = []
@@ -1173,6 +1351,10 @@ pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
     if window == a.active { return }
     a.active = window.clone()
     if now_ms() < a.focus_settled { return }
+    if a.bg_job != 0 || !a.queued_text.is_empty() {
+        a.bg_focus_changed = true
+        a.queued_text.clear()
+    }
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
         a.way.type_stop()
@@ -1181,6 +1363,7 @@ pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
 }
 
 priv fn App.prevent_insertion(mut a: App) needs { Platform } {
+    a.clear_carried()
     a.settle()
     log("kept the text back because another window took focus")
     a.notice("Focus changed. Use copy-last")
@@ -1194,7 +1377,9 @@ pub fn App.step_typing(mut a: App) needs { Platform } {
     }
     if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
-    log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+    let count = std.text.char_count(if a.typing_text.is_empty() { a.said } else { a.typing_text.trim_end() })
+    log("$how $count characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+    a.typing_text = ""
     a.settle()
     a.leave_capsule()
 }
@@ -1947,7 +2132,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.transcribe()
         }
     }
-    if a.phase is .Typing { a.step_typing() }
+    if a.phase is .Typing { a.step_typing() } else if a.way.is_typing() { let _ = a.way.type_step() }
     if a.fetch.is_some() { a.step_fetch() }
     if a.engine_loaded && a.phase is .Idle && now - a.engine_used > UNLOAD_MS {
         a.engine_loaded = false
@@ -1963,15 +2148,18 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
 
 /// Sleep bound for the active dictation phase.
 priv fn App.phase_patience(a: App, now: f64) -> f64 {
-    if a.phase is .Listening { return 16.0 }
-    if a.phase is .Ending {
+    let base: f64 = if a.phase is .Listening {
+        16.0
+    } else if a.phase is .Ending {
         let left = tail_remaining_ms(a.ended, a.tail_speech, a.ending_tail, now)
-        return std.f64.min(16.0, std.f64.max(1.0, left))
+        std.f64.min(16.0, std.f64.max(1.0, left))
+    } else if a.phase is .Typing {
+        if a.keys_deadline > 0.0 { if a.keys_checked { 5.0 } else { 0.0 } } else { 2.0 }
+    } else {
+        1.0e12
     }
-    if a.phase is .Typing {
-        return if a.keys_deadline > 0.0 { if a.keys_checked { 5.0 } else { 0.0 } } else { 2.0 }
-    }
-    1.0e12
+    if !(a.phase is .Typing) && a.way.is_typing() { return std.f64.min(base, 2.0) }
+    base
 }
 
 /// How long the loop may sleep, or nothing when only an event can change anything.

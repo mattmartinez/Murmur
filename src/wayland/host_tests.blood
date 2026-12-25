@@ -658,4 +658,15 @@ test "typing uses US keys and changes keymaps when the characters run out" {
     assert typed == wide
     assert maps == 3
     assert replay("") == ("", 1)
+
+    let cut_t = Typist.of_text(['a', 'b', 'c', 'd'])
+    assert cut_t.cut() is .Unsent { text: "abcd" }
+    for _ in 0..4 { assert cut_t.step() is .Wait }
+    assert cut_t.step() is .Key { .. }
+    assert cut_t.step() is .Key { .. }
+    assert cut_t.cut() is .Unsent { text: "cd" }
+    assert cut_t.step() is .Key { .. }
+    assert cut_t.step() is .Key { .. }
+    assert cut_t.cut() is .Finished
+    assert Typist.of_paste().cut() is .UnsentPaste
 }

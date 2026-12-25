@@ -750,6 +750,78 @@ test "a correction in History updates the dictation and offers its words" {
     }
 }
 
+priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // 1. Back-to-back during Transcribing: first finishes while second listens, both type together.
+    r.dictate(0.1)
+    let job1 = r.a.job
+    assert r.sent() == [32000]
+    r.a.carry_over()
+    r.a.phase = .Listening
+    assert r.a.bg_job == job1
+    r.a.on_speech_event(.Text { job: job1, ms: 1, text: "first" })
+    assert r.a.bg_job == 0 && r.a.queued_text == ["First "]
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "second" })
+    assert r.a.phase is .Typing && r.a.typing_text == "First Second "
+    r.a.cancel()
+
+    // 2. Slow first finishes only after second ends: second waits, then runs, then both type in order.
+    r.dictate(0.1)
+    let slow1 = r.a.job
+    let _ = r.sent()
+    r.a.carry_over()
+    r.a.phase = .Listening
+    r.dictate(0.1)
+    assert r.a.phase is .Transcribing && r.a.waiting_bg
+    assert r.sent() == []
+    r.a.on_speech_event(.Text { job: slow1, ms: 1, text: "slow first" })
+    assert !r.a.waiting_bg && r.a.bg_job == 0
+    assert r.sent() == [32000]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "next" })
+    assert r.a.phase is .Typing && r.a.typing_text == "Slow first Next "
+    r.a.cancel()
+
+    // 3. Back-to-back during Ending preserves a finished early transcript without re-running it.
+    r.let_go(true)
+    let _ = r.sent()
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "early one" })
+    r.a.carry_over()
+    assert r.a.bg_job == 0 && r.a.queued_text == ["Early one "]
+    // An accidental short tap right after still flushes the queued transcript.
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.began = now_ms() - 50.0
+    r.a.tapped = 0.0
+    r.a.accept()
+    assert r.a.phase is .Typing && r.a.typing_text == "Early one "
+
+    // 4. Back-to-back during Typing preserves unsent text when interrupted mid-typing.
+    r.a.carry_over()
+    r.a.phase = .Listening
+    assert r.a.queued_text == ["Early one "]
+    r.a.focus_moved("other-window")
+    assert r.a.queued_text.is_empty() && r.a.bg_focus_changed
+    r.a.cancel()
+    r.close()
+}
+
+test "back-to-back dictations carry over without losing text" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try back_to_back_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "a tip shows once the pointer rests on a setting" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
