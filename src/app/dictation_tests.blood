@@ -18,7 +18,7 @@ priv fn Rig.open(root: str) -> Option<Rig> needs { DictationTest } fails { std.s
     let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
     let model = model_by_id("parakeet")
     place_model(paths, model)?
-    let speech = Speech.start(false)?
+    let speech = Speech.start(SpeechOptions {})?
     let staged = (try Stage.open()).ok() ?? .None
     let .Some(stage) = move staged else {
         speech.close()

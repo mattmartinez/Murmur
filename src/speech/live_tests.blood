@@ -95,7 +95,7 @@ test "live engine loads, transcribes, cancels, switches and recovers" {
     provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         assert Speech.parakeet_ok()
         let .Some(live) = live_setup() else { return }
-        let s = Speech.start(true)?
+        let s = Speech.start(SpeechOptions { verbose: true })?
         let jobs = s.jobs()
         let checked = scope {
             let worker = fork { run_speech_worker(jobs) }
@@ -131,7 +131,7 @@ test "live CPU timing on the engine warm-up input" {
     provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         assert hum().len() == 3 * SAMPLE_RATE
         let .Some(dir) = std.sys.Env.var_non_empty("MURMUR_TEST_CPU_MODELS") else { return }
-        let s = Speech.start(true)?
+        let s = Speech.start(SpeechOptions { verbose: true })?
         let jobs = s.jobs()
         let result = scope {
             let worker = fork { run_speech_worker(jobs) }

@@ -445,6 +445,12 @@ pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], s
 priv fn ParakeetCuda.fill(mut net: ParakeetCuda, file: [u8], encoder: ParakeetEncoder, size: u64) needs { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks } fails { ParakeetError } {
     let api = net.api
     net.enter()?
+    let free: [u64; 1] = [0]
+    let mem_total: [u64; 1] = [0]
+    let need = file.len() + file.len() / 2 + 268435456
+    if ParakeetCudaOs.read_memory(api.memory_info, mut free, mut mem_total) == 0 && free[0] < need {
+        fail ParakeetError.Malformed { what: "low video memory" }
+    }
     let word: [u64; 1] = [0]
     pk_expect("cuMemAllocHost", ParakeetCudaOs.read_word_of(api.host_alloc, mut word, PK_PARAM_PAGE))?
     net.params = word[0]

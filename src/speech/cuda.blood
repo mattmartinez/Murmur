@@ -239,6 +239,8 @@ priv struct Kernels {
     attend: u64 = 0
     normalize: u64 = 0
     write: u64 = 0
+    pack_q5: u64 = 0
+    fuse_bias: u64 = 0
 }
 
 /// Working memory on the card.
@@ -362,43 +364,6 @@ priv fn Buffers.based(b: Buffers, base: u64) -> Buffers {
 
 priv fn is_q5(k: TensorKind) -> bool { k is .Q5_0 | .Q5_1 }
 
-/// Packs one Q5_0 or Q5_1 block of 32 weights into the 24-byte layout `decode_q5` reads.
-/// Returns the six packed words, the scale, and the low offset (`m - 32 * d`) rounded to half float.
-pub fn pack_q5b_block(kind: TensorKind, block: [u8], mut out: [u8]) -> (f32, f32, [u32; 32]) {
-    let d_bits = u16_at(block, 0)
-    let d = std.f16.from_bits(d_bits).to_f32()
-    let (m, qh, qs_at): (f32, u32, u64) = match kind {
-        .Q5_1 => (f16_at(block, 2), u32_at(block, 4), 8),
-        _ => (-16.0f32 * d, u32_at(block, 2), 6),
-    }
-    let low_bits = (m - 32.0f32 * d).to_f16().to_bits()
-    let low = std.f16.from_bits(low_bits).to_f32()
-    let q: [u32; 32] = [0u32; 32]
-    for i in 0..16u64 {
-        let byte = block[qs_at + i].to_u32()
-        q[i] = (byte & 15u32) | (((qh >> i.to_u32()) & 1u32) << 4u32)
-        q[i + 16] = (byte >> 4u32) | (((qh >> (i + 16).to_u32()) & 1u32) << 4u32)
-    }
-    let w0 = d_bits.to_u32() | (low_bits.to_u32() << 16u32)
-    let w1 = 0u32
-    put_u32_le(mut out, 0, w0)
-    for t in 0..4u64 {
-        let wt = 0u32
-        for b in 0..2u64 {
-            let sb = (b * 16).to_u32()
-            wt |= q[8 * t + b] << sb
-            wt |= q[8 * t + 2 + b] << (5u32 + sb)
-            wt |= q[8 * t + 4 + b] << (10u32 + sb)
-            let last = q[8 * t + 6 + b]
-            wt |= (last >> 4u32) << (15u32 + sb)
-            w1 |= (last & 15u32) << ((4 * t).to_u32() + sb)
-        }
-        put_u32_le(mut out, 8 + t * 4, wt)
-    }
-    put_u32_le(mut out, 4, w1)
-    (d, low, q)
-}
-
 priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {
     out[at] = (v & 255u32).to_u8()
     out[at + 1] = ((v >> 8u32) & 255u32).to_u8()
@@ -406,24 +371,105 @@ priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {
     out[at + 3] = ((v >> 24u32) & 255u32).to_u8()
 }
 
-priv fn pack_q5b_tensor(file: [u8], t: Tensor, mut out: [u8]) needs { std.tasks.Tasks } {
-    let src = t.bytes(file)
-    let src_block: u64 = if t.kind == .Q5_1 { 24 } else { 22 }
-    let blocks_per_row = t.cols / QUANT_BLOCK
-    let out_row = blocks_per_row * 24
-    let src_row = blocks_per_row * src_block
-    let chunk: u64 = if t.rows >= 2048 { 256 } else { t.rows }
-    std.tasks.par_for_chunks_mut(mut out, chunk * out_row) { (c: u64, mut part: [u8]) -> () =>
-        let rows = part.len() / out_row
-        for r in 0..rows {
-            let gr = c * chunk + r
-            for b in 0..blocks_per_row {
-                let sf = gr * src_row + b * src_block
-                let df = r * out_row + b * 24
-                let _ = pack_q5b_block(t.kind, src[sf..sf + src_block], mut part[df..df + 24])
-            }
-        }
+@derive(Copy)
+priv struct FuseJob {
+    w: u64
+    w_stride: u64
+    bias: u64
+    norm: u64
+    out: u64
+    rows: u64
+    blocks: u64
+}
+
+/// One packed upload destined for video memory.
+priv enum WeightPack {
+    Matrix { kind: CudaKind, tensors: Vec<Tensor> }
+    Conv { t: Tensor, pad_cols: u64 }
+    Floats { t: Tensor }
+    NormPair { scale: Tensor, bias: Tensor }
+    Biases { parts: Vec<Option<Tensor>>, width: u64 }
+    Reserve { bytes: u64 }
+}
+
+priv fn WeightPack.byte_len(p: WeightPack) -> u64 {
+    match p {
+        .Matrix { kind, tensors } => {
+            let total: u64 = 0
+            for t in tensors { total += t.rows * (t.cols * kind.block_bytes() / QUANT_BLOCK) }
+            total
+        },
+        .Conv { t, pad_cols } => t.depth * pad_cols * 2,
+        .Floats { t } => t.elements() * 4,
+        .NormPair { scale, bias } => (scale.elements() + bias.elements()) * 4,
+        .Biases { parts, width } => parts.len() * width * 4,
+        .Reserve { bytes } => bytes,
     }
+}
+
+priv fn WeightPack.build(p: WeightPack, file: [u8]) -> Vec<u8> {
+    match p {
+        .Matrix { tensors, .. } => {
+            let out: Vec<u8> = []
+            for t in tensors { out.append_move(pack_half_tensor(file, t)) }
+            out
+        },
+        .Conv { t, pad_cols } => pack_conv_padded(file, t, pad_cols),
+        .Floats { t } => t.bytes(file).to_vec(),
+        .NormPair { scale, bias } => {
+            let out = scale.bytes(file).to_vec()
+            for b in bias.bytes(file) { out.push(b) }
+            out
+        },
+        .Biases { parts, width } => {
+            let out = Vec.filled<u8>(parts.len() * width * 4, 0u8)
+            for i in 0..parts.len() {
+                if parts[i] is .Some(t) {
+                    let src = t.bytes(file)
+                    let at = i * width * 4
+                    for j in 0..src.len() { out[at + j] = src[j] }
+                }
+            }
+            out
+        },
+        .Reserve { .. } => [],
+    }
+}
+
+priv struct WeightUpload { pack: WeightPack, at: u64 }
+
+priv struct WeightPlan { base: u64, size: u64, uploads: Vec<WeightUpload>, fuses: Vec<FuseJob> }
+
+priv fn WeightPlan.place(mut p: WeightPlan, move pack: WeightPack) -> u64 {
+    let at = p.base + p.size
+    p.size += round_up(pack.byte_len(), 256)
+    p.uploads.push(WeightUpload { pack: move pack, at })
+    at
+}
+
+priv fn WeightPlan.matrix(mut p: WeightPlan, tensors: [Tensor]) -> CudaMatrix {
+    let all_q5 = true
+    let rows: u64 = 0
+    for t in tensors {
+        if !is_q5(t.kind) { all_q5 = false }
+        rows += t.rows
+    }
+    let kind: CudaKind = if all_q5 { .Q5 } else { .F16 }
+    let cols = tensors[0].cols
+    let at = p.place(.Matrix { kind, tensors: tensors.to_vec() })
+    CudaMatrix { kind, at, rows, cols }
+}
+
+priv fn can_use_write(parts: WhisperParts<Tensor>, h: Hparams) -> bool {
+    if h.n_text_state > 2048 || h.n_text_state / QUANT_BLOCK < 8 || !is_q5(parts.tokens.kind) { return false }
+    for b in parts.decoder {
+        let mats: [Tensor; 8] = [
+            b.attention.query.weight, b.attention.key, b.attention.value.weight, b.attention.out.weight,
+            b.cross.query.weight, b.cross.out.weight, b.mlp.up.weight, b.mlp.down.weight,
+        ]
+        for m in mats { if !is_q5(m.kind) { return false } }
+    }
+    true
 }
 
 priv fn half_bytes(values: [f32]) -> Vec<u8> {
@@ -466,167 +512,8 @@ priv fn tensor_floats(file: [u8], t: Tensor) -> Vec<f32> {
     out
 }
 
-/// Computes `[bias + W @ norm_bias, W @ norm_scale]` for stacked Q5 matrices `weights`, using the
-/// exact half-float weights that `decode_q5` unpacks on the card.
-priv fn build_fused_bias(file: [u8], weights: [Tensor], biases: [Option<Tensor>], norm_scale: Tensor, norm_bias: Tensor) -> Vec<u8> needs { std.tasks.Tasks } {
-    let total_rows: u64 = 0
-    for w in weights { total_rows += w.rows }
-    let ns = tensor_floats(file, norm_scale)
-    let nb = tensor_floats(file, norm_bias)
-    let out_b = Vec.filled<f32>(total_rows, 0.0f32)
-    let out_s = Vec.filled<f32>(total_rows, 0.0f32)
-    let row_off: u64 = 0
-    for idx in 0..weights.len() {
-        let t = weights[idx]
-        let bias = if biases[idx] is .Some(bt) { tensor_floats(file, bt) } else { [] }
-        let src = t.bytes(file)
-        let src_block: u64 = if t.kind == .Q5_1 { 24 } else { 22 }
-        let blocks_per_row = t.cols / QUANT_BLOCK
-        let src_row = blocks_per_row * src_block
-        let pair = Vec.filled<f32>(t.rows * 2, 0.0f32)
-        let chunk: u64 = if t.rows >= 2048 { 256 } else { t.rows }
-        std.tasks.par_for_chunks_mut(mut pair, chunk * 2) { (c: u64, mut part: [f32]) -> () =>
-            let rows = part.len() / 2
-            let scratch: [u8; 24] = [0u8; 24]
-            for r in 0..rows {
-                let gr = c * chunk + r
-                let sb = if bias.is_empty() { 0.0f32 } else { bias[gr] }
-                let ss = 0.0f32
-                for b in 0..blocks_per_row {
-                    let sf = gr * src_row + b * src_block
-                    let (d, low, q) = pack_q5b_block(t.kind, src[sf..sf + src_block], mut scratch)
-                    let base = b * QUANT_BLOCK
-                    for j in 0..QUANT_BLOCK {
-                        let wv = ((q[j] + 32u32).to_f32() * d + low).to_f16().to_f32()
-                        sb += wv * nb[base + j]
-                        ss += wv * ns[base + j]
-                    }
-                }
-                part[r * 2] = sb
-                part[r * 2 + 1] = ss
-            }
-        }
-        for r in 0..t.rows {
-            out_b[row_off + r] = pair[r * 2]
-            out_s[row_off + r] = pair[r * 2 + 1]
-        }
-        row_off += t.rows
-    }
-    let bytes = std.bytes.Bytes.with_capacity(total_rows * 8)
-    for v in out_b { bytes.push_u32_le(v.to_bits()) }
-    for v in out_s { bytes.push_u32_le(v.to_bits()) }
-    std.bytes.Bytes.into_vec(move bytes)
-}
-
-/// One packed upload destined for video memory.
-priv enum WeightPack {
-    Matrix { kind: CudaKind, tensors: Vec<Tensor> }
-    Conv { t: Tensor, pad_cols: u64 }
-    Floats { t: Tensor }
-    NormPair { scale: Tensor, bias: Tensor }
-    Biases { parts: Vec<Option<Tensor>>, width: u64 }
-    FusedBias { weights: Vec<Tensor>, biases: Vec<Option<Tensor>>, norm_scale: Tensor, norm_bias: Tensor }
-}
-
-priv fn WeightPack.byte_len(p: WeightPack) -> u64 {
-    match p {
-        .Matrix { kind, tensors } => {
-            let total: u64 = 0
-            for t in tensors { total += t.rows * (t.cols * kind.block_bytes() / QUANT_BLOCK) }
-            total
-        },
-        .Conv { t, pad_cols } => t.depth * pad_cols * 2,
-        .Floats { t } => t.elements() * 4,
-        .NormPair { scale, bias } => (scale.elements() + bias.elements()) * 4,
-        .Biases { parts, width } => parts.len() * width * 4,
-        .FusedBias { weights, .. } => {
-            let rows: u64 = 0
-            for w in weights { rows += w.rows }
-            rows * 8
-        },
-    }
-}
-
-priv fn WeightPack.build(p: WeightPack, file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
-    match p {
-        .Matrix { kind, tensors } => match kind {
-            .Q5 => {
-                let total = p.byte_len()
-                let out = Vec.filled<u8>(total, 0u8)
-                let at: u64 = 0
-                for t in tensors {
-                    let len = t.rows * (t.cols * 24 / QUANT_BLOCK)
-                    pack_q5b_tensor(file, t, mut out[at..at + len])
-                    at += len
-                }
-                out
-            },
-            _ => {
-                let out: Vec<u8> = []
-                for t in tensors { out.append_move(pack_half_tensor(file, t)) }
-                out
-            },
-        },
-        .Conv { t, pad_cols } => pack_conv_padded(file, t, pad_cols),
-        .Floats { t } => t.bytes(file).to_vec(),
-        .NormPair { scale, bias } => {
-            let out = scale.bytes(file).to_vec()
-            for b in bias.bytes(file) { out.push(b) }
-            out
-        },
-        .Biases { parts, width } => {
-            let out = Vec.filled<u8>(parts.len() * width * 4, 0u8)
-            for i in 0..parts.len() {
-                if parts[i] is .Some(t) {
-                    let src = t.bytes(file)
-                    let at = i * width * 4
-                    for j in 0..src.len() { out[at + j] = src[j] }
-                }
-            }
-            out
-        },
-        .FusedBias { weights, biases, norm_scale, norm_bias } => build_fused_bias(file, weights, biases, norm_scale, norm_bias),
-    }
-}
-
-priv struct WeightUpload { pack: WeightPack, at: u64 }
-
-priv struct WeightPlan { base: u64, size: u64, uploads: Vec<WeightUpload> }
-
-priv fn WeightPlan.place(mut p: WeightPlan, move pack: WeightPack) -> u64 {
-    let at = p.base + p.size
-    p.size += round_up(pack.byte_len(), 256)
-    p.uploads.push(WeightUpload { pack: move pack, at })
-    at
-}
-
-priv fn WeightPlan.matrix(mut p: WeightPlan, tensors: [Tensor]) -> CudaMatrix {
-    let all_q5 = true
-    let rows: u64 = 0
-    for t in tensors {
-        if !is_q5(t.kind) { all_q5 = false }
-        rows += t.rows
-    }
-    let kind: CudaKind = if all_q5 { .Q5 } else { .F16 }
-    let cols = tensors[0].cols
-    let at = p.place(.Matrix { kind, tensors: tensors.to_vec() })
-    CudaMatrix { kind, at, rows, cols }
-}
-
-priv fn can_use_write(parts: WhisperParts<Tensor>, h: Hparams) -> bool {
-    if h.n_text_state > 2048 || h.n_text_state / QUANT_BLOCK < 8 || !is_q5(parts.tokens.kind) { return false }
-    for b in parts.decoder {
-        let mats: [Tensor; 8] = [
-            b.attention.query.weight, b.attention.key, b.attention.value.weight, b.attention.out.weight,
-            b.cross.query.weight, b.cross.out.weight, b.mlp.up.weight, b.mlp.down.weight,
-        ]
-        for m in mats { if !is_q5(m.kind) { return false } }
-    }
-    true
-}
-
 priv fn lay_out_weights(parts: WhisperParts<Tensor>, h: Hparams, base: u64) -> (ModelWeights, WeightPlan) {
-    let p = WeightPlan { base, size: 0, uploads: [] }
+    let p = WeightPlan { base, size: 0, uploads: [], fuses: [] }
     let state = h.n_audio_state
     let conv1_cols = round_up(3 * h.n_mels, 64)
     let conv1 = CudaMatrix { kind: .F16, at: p.place(.Conv { t: parts.conv1.weight, pad_cols: conv1_cols }), rows: state, cols: conv1_cols }
@@ -667,38 +554,17 @@ priv fn lay_out_weights(parts: WhisperParts<Tensor>, h: Hparams, base: u64) -> (
         let start = base + p.size
         let n1 = p.place(.NormPair { scale: a.norm.scale, bias: a.norm.bias }) - start
         let qkv_m = p.matrix([a.query.weight, a.key, a.value.weight])
-        let qkvb = if can_write {
-            p.place(.FusedBias {
-                weights: [a.query.weight, a.key, a.value.weight],
-                biases: [.Some(a.query.bias), .None, .Some(a.value.bias)],
-                norm_scale: a.norm.scale,
-                norm_bias: a.norm.bias,
-            }) - start
-        } else { 0 }
+        let qkvb = if can_write { p.place(.Reserve { bytes: 3 * state * 8 }) - start } else { 0 }
         let o1_m = p.matrix([a.out.weight])
         let o1b = p.place(.Floats { t: a.out.bias }) - start
         let n2 = p.place(.NormPair { scale: c.norm.scale, bias: c.norm.bias }) - start
         let q_m = p.matrix([c.query.weight])
-        let qb = if can_write {
-            p.place(.FusedBias {
-                weights: [c.query.weight],
-                biases: [.Some(c.query.bias)],
-                norm_scale: c.norm.scale,
-                norm_bias: c.norm.bias,
-            }) - start
-        } else { 0 }
+        let qb = if can_write { p.place(.Reserve { bytes: state * 8 }) - start } else { 0 }
         let o2_m = p.matrix([c.out.weight])
         let o2b = p.place(.Floats { t: c.out.bias }) - start
         let n3 = p.place(.NormPair { scale: m.norm.scale, bias: m.norm.bias }) - start
         let up_m = p.matrix([m.up.weight])
-        let upb = if can_write {
-            p.place(.FusedBias {
-                weights: [m.up.weight],
-                biases: [.Some(m.up.bias)],
-                norm_scale: m.norm.scale,
-                norm_bias: m.norm.bias,
-            }) - start
-        } else { 0 }
+        let upb = if can_write { p.place(.Reserve { bytes: 4 * state * 8 }) - start } else { 0 }
         let down_m = p.matrix([m.down.weight])
         let downb = p.place(.Floats { t: m.down.bias }) - start
         if i == 0 {
@@ -723,16 +589,21 @@ priv fn lay_out_weights(parts: WhisperParts<Tensor>, h: Hparams, base: u64) -> (
         dec_extra[i].up_bias = p.place(.Floats { t: b.mlp.up.bias })
         dec_extra[i].cross_kv = p.matrix([b.cross.key, b.cross.value.weight])
         dec_extra[i].cross_kv_bias = p.place(.Biases { parts: [.None, .Some(b.cross.value.bias)], width: state })
+        if can_write {
+            let lb = dec_extra[i].layer_base
+            let blocks = state / QUANT_BLOCK
+            let stride = blocks * 24
+            p.fuses.push(FuseJob { w: lb + dec_off.qkv, w_stride: stride, bias: dec_extra[i].qkv_bias, norm: lb + dec_off.n1, out: lb + dec_off.qkvb, rows: 3 * state, blocks })
+            p.fuses.push(FuseJob { w: lb + dec_off.q, w_stride: stride, bias: dec_extra[i].q_bias, norm: lb + dec_off.n2, out: lb + dec_off.qb, rows: state, blocks })
+            p.fuses.push(FuseJob { w: lb + dec_off.up, w_stride: stride, bias: dec_extra[i].up_bias, norm: lb + dec_off.n3, out: lb + dec_off.upb, rows: 4 * state, blocks })
+        }
     }
     let decoder_norm = p.place(.NormPair { scale: parts.decoder_norm.scale, bias: parts.decoder_norm.bias })
     let tokens = p.matrix([parts.tokens])
     let token_bias = if can_write {
-        p.place(.FusedBias {
-            weights: [parts.tokens],
-            biases: [.None],
-            norm_scale: parts.decoder_norm.scale,
-            norm_bias: parts.decoder_norm.bias,
-        })
+        let out = p.place(.Reserve { bytes: h.n_vocab * 8 })
+        p.fuses.push(FuseJob { w: tokens.at, w_stride: tokens.row_bytes(), bias: 0, norm: decoder_norm, out, rows: h.n_vocab, blocks: state / QUANT_BLOCK })
+        out
     } else { 0 }
     let w = ModelWeights {
         conv1, conv1_bias, conv2, conv2_bias, encoder_positions, encoder: move encoder, encoder_norm,
@@ -785,6 +656,12 @@ pub fn WhisperCuda.open(api: CudaApi, card: CudaCard, file: [u8], model: Whisper
 priv fn WhisperCuda.fill(mut net: WhisperCuda, file: [u8], parts: WhisperParts<Tensor>, total: u64) needs { CudaOs, std.Unsafe, std.tasks.Tasks } fails { SpeechError } {
     let api = net.api
     net.enter()?
+    let free: [u64; 1] = [0]
+    let mem_total: [u64; 1] = [0]
+    let need = memory_needed(file.len())
+    if CudaOs.read_memory(api.memory_info, mut free, mut mem_total) == 0 && free[0] < need {
+        fail SpeechError.Malformed { what: "low video memory (${free[0] / 1048576} MiB free, need ${need / 1048576} MiB)" }
+    }
     let word: [u64; 1] = [0]
     expect("cuMemAllocHost", CudaOs.read_word_of(api.host_alloc, mut word, PARAM_PAGE))?
     net.params = word[0]
@@ -802,24 +679,65 @@ priv fn WhisperCuda.fill(mut net: WhisperCuda, file: [u8], parts: WhisperParts<T
         attend: net.kernel(c"attend")?,
         normalize: net.kernel(c"normalize")?,
         write: net.kernel(c"write")?,
+        pack_q5: net.kernel(c"pack_q5")?,
+        fuse_bias: net.kernel(c"fuse_bias")?,
     }
     let plan = Buffers.plan(net.shape)
     expect("cuMemAlloc", CudaOs.read_word_of(api.memory_alloc, mut word, plan.size))?
     net.buffers = plan.based(word[0])
-    expect("cuMemsetD8", CudaOs.call_three(api.memory_fill, word[0], 0, plan.size))?
     expect("cuMemAlloc", CudaOs.read_word_of(api.memory_alloc, mut word, total))?
     net.weights = word[0]
     expect("cuMemsetD8", CudaOs.call_three(api.memory_fill, net.weights + total - TAIL_PAD, 0, TAIL_PAD))?
     let (w, layout) = lay_out_weights(parts, net.shape, net.weights)
     net.w = move w
+    net.upload_weights(file, layout)?
+    expect("cuMemsetD8", CudaOs.call_three(api.memory_fill, net.buffers.base, 0, plan.size))?
+    net.wait()?
+}
+
+/// Uploads raw Q5 blocks into scratch memory and repacks them on the card, avoiding CPU bit packing.
+priv fn WhisperCuda.upload_q5_tensor(net: WhisperCuda, file: [u8], t: Tensor, dst: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let raw = t.bytes(file)
+    let is_q5_1: u64 = if t.kind == .Q5_1 { 1 } else { 0 }
+    let src_block: u64 = if is_q5_1 != 0 { 24 } else { 22 }
+    let total_blocks = raw.len() / src_block
+    let max_blocks = net.buffers.size / src_block
+    let done: u64 = 0
+    while done < total_blocks {
+        let count = std.num.min(total_blocks - done, max_blocks)
+        let from = done * src_block
+        expect("cuMemcpyHtoD", CudaOs.upload(net.api.upload, net.buffers.base, raw[from..from + count * src_block], count * src_block))?
+        net.launch(net.kernels.pack_q5, (round_up(count, 256) / 256, 1, 1), 256, [net.buffers.base, dst + done * 24, count, is_q5_1])?
+        done += count
+    }
+}
+
+priv fn WhisperCuda.upload_weights(net: WhisperCuda, file: [u8], layout: WeightPlan) needs { CudaOs, std.Unsafe, std.tasks.Tasks } fails { SpeechError } {
+    let cpu_jobs: Vec<WeightUpload> = []
+    for u in layout.uploads {
+        match u.pack {
+            .Matrix { kind: .Q5, tensors } => {
+                let dst = u.at
+                for t in tensors {
+                    net.upload_q5_tensor(file, t, dst)?
+                    dst += t.rows * (t.cols * 24 / QUANT_BLOCK)
+                }
+            },
+            .Reserve { .. } => (),
+            _ => cpu_jobs.push(u.clone()),
+        }
+    }
     let at: u64 = 0
-    while at < layout.uploads.len() {
-        let batch = layout.uploads[at..std.num.min(at + 32, layout.uploads.len())]
+    while at < cpu_jobs.len() {
+        let batch = cpu_jobs[at..std.num.min(at + 32, cpu_jobs.len())]
         let packed = std.tasks.par_map(batch, |u| u.pack.build(file))
         for i in 0..batch.len() {
-            expect("cuMemcpyHtoD", CudaOs.upload(api.upload, batch[i].at, packed[i], packed[i].len()))?
+            expect("cuMemcpyHtoD", CudaOs.upload(net.api.upload, batch[i].at, packed[i], packed[i].len()))?
         }
         at += batch.len()
+    }
+    for f in layout.fuses {
+        net.launch(net.kernels.fuse_bias, (round_up(f.rows, 8) / 8, 1, 1), 256, [f.w, f.w_stride, f.bias, f.norm, f.out, f.rows, f.blocks])?
     }
 }
 

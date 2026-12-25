@@ -834,6 +834,74 @@ priv fn emit_write(mut p: std.bytes.Bytes) {
     p.push_str("next:\nadd.u32 %r12, %r12, 1; setp.le.u32 %p1, %r12, %r13;\n@%p1 bra phase;\nret;\n}\n")
 }
 
+/// pack_q5(src, dst, blocks, is_q5_1): packs raw GGML Q5_0 or Q5_1 blocks into 24-byte Q5b blocks.
+priv fn emit_pack_q5(mut p: std.bytes.Bytes) {
+    begin_kernel(mut p, "pack_q5", 4)
+    p.push_str("mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 8; add.u32 %r0, %r0, %r1; setp.ge.u32 %p0, %r0, %ra2;\n@%p0 ret;\n")
+    p.push_str("setp.ne.u32 %p1, %ra3, 0; selp.u32 %r1, 24, 22, %p1; mul.wide.u32 %d1, %r0, %r1; add.u64 %d1, %d1, %da0; ")
+    p.push_str("mul.wide.u32 %d2, %r0, 24; add.u64 %d2, %d2, %da1; ld.global.b16 %h0, [%d1]; cvt.f32.f16 %f0, %h0;\n")
+    p.push_str("mul.f32 %f1, %f0, 0fC1800000; mov.u64 %d3, 2;\n@!%p1 bra q5_hdr_done;\n")
+    p.push_str("ld.global.b16 %h1, [%d1+2]; cvt.f32.f16 %f1, %h1; mov.u64 %d3, 4;\nq5_hdr_done:\n")
+    p.push_str("fma.rn.f32 %f2, %f0, 0fC2000000, %f1; cvt.rn.f16.f32 %h2, %f2; mov.b32 %r10, {%h0, %h2};\n")
+    p.push_str("add.u64 %d4, %d1, %d3; ld.global.u16 %r5, [%d4]; ld.global.u16 %r6, [%d4+2]; shl.b32 %r6, %r6, 16; or.b32 %r7, %r5, %r6; ")
+    p.push_str("add.u64 %d5, %d4, 4; mov.u32 %r11, 0;\n")
+    for t in 0..4u64 {
+        let base_off = (t % 2) * 8
+        let hi_nib = t >= 2
+        p.push_str("mov.u32 %r${12 + t}, 0;\n")
+        for b in 0..2u64 {
+            let sb = b * 16
+            for k in 0..4u64 {
+                let idx = 8 * t + k * 2 + b
+                let byte_off = base_off + k * 2 + b
+                p.push_str("ld.global.u8 %r20, [%d5+$byte_off]; ")
+                if hi_nib { p.push_str("shr.u32 %r20, %r20, 4; ") } else { p.push_str("and.b32 %r20, %r20, 15; ") }
+                p.push_str("shr.u32 %r21, %r7, $idx; and.b32 %r21, %r21, 1; shl.b32 %r21, %r21, 4; or.b32 %r20, %r20, %r21;\n")
+                if k < 3 {
+                    p.push_str("shl.b32 %r20, %r20, ${k * 5 + sb}; or.b32 %r${12 + t}, %r${12 + t}, %r20;\n")
+                } else {
+                    p.push_str("shr.u32 %r22, %r20, 4; shl.b32 %r22, %r22, ${15 + sb}; or.b32 %r${12 + t}, %r${12 + t}, %r22; ")
+                    p.push_str("and.b32 %r20, %r20, 15; shl.b32 %r20, %r20, ${4 * t + sb}; or.b32 %r11, %r11, %r20;\n")
+                }
+            }
+        }
+    }
+    p.push_str("st.global.v2.u32 [%d2], {%r10, %r11}; st.global.v2.u32 [%d2+8], {%r12, %r13}; st.global.v2.u32 [%d2+16], {%r14, %r15};\nret;\n}\n")
+}
+
+/// fuse_bias(w, w_stride, bias, norm, out, rows, blocks): writes `[bias + W @ norm_bias, W @ norm_scale]`
+/// using the exact half-float weights `decode_q5` unpacks. One warp per row, 8 warps per block.
+priv fn emit_fuse_bias(mut p: std.bytes.Bytes) {
+    begin_kernel(mut p, "fuse_bias", 7)
+    p.push_str("mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; shr.u32 %r2, %r0, 5; and.b32 %r3, %r1, 3; shr.u32 %r4, %r1, 2;\n")
+    p.push_str("mov.u32 %r5, %ctaid.x; shl.b32 %r5, %r5, 3; add.u32 %r5, %r5, %r2; setp.ge.u32 %p0, %r5, %ra5;\n@%p0 ret;\n")
+    p.push_str("shl.b32 %r10, %r3, 2; cvt.u64.u32 %d2, %r10; sub.u32 %r10, 5, %r10; and.b32 %r10, %r10, 31;\n")
+    p.push_str("mul.wide.u32 %d1, %r5, %ra1; add.u64 %d1, %d1, %da0; shl.b32 %r6, %ra6, 7; cvt.u64.u32 %d5, %r6;\n")
+    p.push_str("mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.u32 %r7, %r4;\nfuse_loop:\nsetp.ge.u32 %p1, %r7, %ra6;\n@%p1 bra fuse_reduce;\n")
+    p.push_str("mul.wide.u32 %d3, %r7, 24; add.u64 %d3, %d3, %d1; ld.global.v2.b32 {%r20, %r21}, [%d3]; ")
+    p.push_str("add.u64 %d4, %d3, %d2; ld.global.b32 %r22, [%d4+8];\n")
+    emit_decode_q5(mut p, 20, 30, 1)
+    p.push_str("shl.b32 %r8, %r7, 5; shl.b32 %r9, %r3, 3; add.u32 %r8, %r8, %r9; mul.wide.u32 %d6, %r8, 4; add.u64 %d6, %d6, %da3; add.u64 %d7, %d6, %d5;\n")
+    for half in 0..2u64 {
+        p.push_str("ld.global.v4.f32 {%f10, %f11, %f12, %f13}, [%d6+${half * 16}]; ld.global.v4.f32 {%f20, %f21, %f22, %f23}, [%d7+${half * 16}];\n")
+        for pair in 0..2u64 {
+            let wr = 30 + half * 2 + pair
+            p.push_str("mov.b32 {%h0, %h1}, %r$wr; cvt.f32.f16 %f30, %h0; cvt.f32.f16 %f31, %h1; ")
+            p.push_str("fma.rn.f32 %f1, %f30, %f${10 + pair * 2}, %f1; fma.rn.f32 %f1, %f31, %f${11 + pair * 2}, %f1; ")
+            p.push_str("fma.rn.f32 %f0, %f30, %f${20 + pair * 2}, %f0; fma.rn.f32 %f0, %f31, %f${21 + pair * 2}, %f0;\n")
+        }
+    }
+    p.push_str("add.u32 %r7, %r7, 8;\nbra fuse_loop;\nfuse_reduce:\n")
+    for hop in [1u64, 2, 4, 8, 16] {
+        for f in [0u64, 1] {
+            p.push_str("mov.b32 %r25, %f$f; shfl.sync.bfly.b32 %r26, %r25, $hop, 31, -1; mov.b32 %f32, %r26; add.f32 %f$f, %f$f, %f32;\n")
+        }
+    }
+    p.push_str("setp.ne.u32 %p2, %r1, 0;\n@%p2 ret;\nsetp.ne.u64 %p3, %da2, 0; mul.wide.u32 %d8, %r5, 4; add.u64 %d9, %d8, %da2; mov.f32 %f33, 0f00000000;\n")
+    p.push_str("@%p3 ld.global.f32 %f33, [%d9];\nadd.f32 %f0, %f0, %f33; add.u64 %d8, %d8, %da4; st.global.f32 [%d8], %f0; ")
+    p.push_str("mul.wide.u32 %d9, %ra5, 4; add.u64 %d8, %d8, %d9; st.global.f32 [%d8], %f1;\nret;\n}\n")
+}
+
 /// The whole module as PTX source.
 pub fn whisper_ptx() -> str {
     let p = std.bytes.Bytes.with_capacity(524288)
@@ -847,5 +915,7 @@ pub fn whisper_ptx() -> str {
     emit_attend(mut p)
     emit_normalize(mut p)
     emit_write(mut p)
+    emit_pack_q5(mut p)
+    emit_fuse_bias(mut p)
     p.to_str() ?? ""
 }

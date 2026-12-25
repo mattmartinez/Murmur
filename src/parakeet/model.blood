@@ -53,13 +53,20 @@ priv fn pk_open_card(raw: [u8], file: ParakeetFile, encoder: ParakeetEncoder, wa
     let .Some(api) = ParakeetCudaApi.open() else { return (.None, -1, "no usable NVIDIA driver") }
     let cards = api.cards()
     let best: Option<u64> = .None
-    let most_free: u64 = 0
-    for i in 0..cards.len() {
-        if wanted != "auto" && cards[i].id != wanted { continue }
-        let free = api.free_memory(cards[i])
-        if free > most_free {
-            best = .Some(i)
-            most_free = free
+    if wanted != "auto" {
+        for i in 0..cards.len() {
+            if cards[i].id == wanted { best = .Some(i); break }
+        }
+    } else if cards.len() == 1 {
+        best = .Some(0)
+    } else {
+        let most_free: u64 = 0
+        for i in 0..cards.len() {
+            let free = api.free_memory(cards[i])
+            if free > most_free {
+                best = .Some(i)
+                most_free = free
+            }
         }
     }
     let .Some(pick) = best else {
