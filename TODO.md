@@ -10,4 +10,4 @@
 ## Someday
 
 - [ ] Run on NVIDIA cards without the CUDA library. Murmur would have to talk to NVIDIA's kernel driver and compile its GPU code itself.
-- [ ] Run without the system's libc. Blood's runtime has to stop using it first, and the CUDA library has to go too, because it needs libc.
+- [ ] Run without the system's libc. A possible replacement is [blibc](https://github.com/maria-rcks/blibc), which is written in Blood.
