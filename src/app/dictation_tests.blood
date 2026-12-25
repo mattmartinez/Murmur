@@ -276,8 +276,15 @@ priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     let first_pause = r.a.job
     r.a.on_speech_event(.Text { job: first_pause, ms: 1, text: "first part" })
     assert r.a.phase is .Listening
+    // Voice straddling 30 ms loudness frame boundaries resets pause-ahead and waits for a fresh quiet pause.
+    let brief = square_wave(240, 0.0005)
+    brief.append_move(square_wave(480, 0.0036))
+    brief.append_move(square_wave(480, 0.0005))
+    r.listen_for(1400.0, move brief)
+    assert r.sent() == []
+    assert r.a.quiet_samples == 0
     // More voice cancels the pause-ahead result and starts a fresh run at the next pause.
-    let more = square_wave(4800, 0.006)
+    let more = square_wave(3600, 0.006)
     more.append_move(square_wave(3840, 0.0005))
     r.listen_for(1800.0, move more)
     assert r.sent() == [25440]
