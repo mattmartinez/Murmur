@@ -280,3 +280,11 @@ test "request ids wrap to one" {
     assert next_request(0) == 1
     assert next_request(std.i32.MAX) == 1
 }
+
+test "Whisper runs without the NVIDIA driver" {
+    provide { std.Unsafe } { provide { CudaOs } { assert CudaApi.open_library(c"libmurmur-missing.so").is_none() } }
+}
+
+test "Whisper turns down a library that lacks the driver's functions" {
+    provide { std.Unsafe } { provide { CudaOs } { assert CudaApi.open_library(c"libc.so.6").is_none() } }
+}
