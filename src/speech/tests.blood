@@ -296,3 +296,35 @@ test "Whisper runs without the NVIDIA driver" {
 test "Whisper turns down a library that lacks the driver's functions" {
     provide { std.Unsafe } { provide { CudaOs } { assert CudaApi.open_library(c"libc.so.6").is_none() } }
 }
+
+test "packed Q5 blocks unpack back to the same 32 half-float weights" {
+    for (kind, hex_block, hex_vals) in [(TensorKind.Q5_0, Q5_0_BLOCK, Q5_0_VALUES), (TensorKind.Q5_1, Q5_1_BLOCK, Q5_1_VALUES)] {
+        let raw = from_hex(hex_block)
+        let want = expand(.F32, from_hex(hex_vals), 32)
+        let packed = Vec.filled<u8>(24, 0u8)
+        let (d, low, q) = pack_q5b_block(kind, raw, mut packed)
+        let w0 = u32_at(packed, 0)
+        let w1 = u32_at(packed, 4)
+        let d_out = std.f16.from_bits((w0 & 65535u32).to_u16()).to_f32()
+        let low_out = std.f16.from_bits((w0 >> 16u32).to_u16()).to_f32()
+        assert d_out == d && low_out == low
+        for t in 0..4u64 {
+            let wt = u32_at(packed, 8 + t * 4)
+            for b in 0..2u64 {
+                let sb = (b * 16).to_u32()
+                let levels: [u32; 4] = [
+                    (wt >> sb) & 31u32,
+                    (wt >> (5u32 + sb)) & 31u32,
+                    (wt >> (10u32 + sb)) & 31u32,
+                    (((wt >> (15u32 + sb)) & 1u32) << 4u32) | ((w1 >> ((4 * t).to_u32() + sb)) & 15u32),
+                ]
+                for s in 0..4u64 {
+                    let idx = 8 * t + 2 * s + b
+                    assert levels[s] == q[idx]
+                    let got = ((levels[s] + 32u32).to_f32() * d_out + low_out).to_f16().to_f32()
+                    assert (got - want[idx]).abs() < 0.002f32
+                }
+            }
+        }
+    }
+}

@@ -169,8 +169,14 @@ priv fn barred_tokens(v: Vocab) -> Vec<u64> {
 
 priv fn Whisper.feed(mut w: Whisper, tokens: [u64], past: u64) needs { SpeechHost } fails { SpeechError } {
     let embedded = embed_tokens(w.map.view_of(), w.parts, tokens, past)
-    if w.cuda is .Some(net) { net.decode(embedded, past)? }
-    else { w.cpu.decode(w.map.view_of(), w.parts, w.file.hparams, move embedded, past) }
+    let taken = std.mem.replace(mut w.cuda, .None)
+    if move taken is .Some(net) {
+        let ran = try net.decode(embedded, past)
+        if std.mem.replace(mut w.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+        ran?
+    } else {
+        w.cpu.decode(w.map.view_of(), w.parts, w.file.hparams, move embedded, past)
+    }
 }
 
 /// How many encoder frames to encode when the first `sound` mel frames of a window may hold sound.
@@ -180,14 +186,26 @@ pub fn frames_to_encode(sound: u64) -> u64 {
 
 /// Encodes one window with sound in its first `sound` mel frames and silence after them.
 priv fn Whisper.encode(mut w: Whisper, mel: [f32], sound: u64, abort: AbortFlag) needs { SpeechHost } fails { SpeechError } {
-    if w.cuda is .Some(net) { net.encode(mel, frames_to_encode(sound), abort)? }
-    else { w.cpu.encode(w.map.view_of(), w.parts, w.file.hparams, mel, abort)? }
+    let taken = std.mem.replace(mut w.cuda, .None)
+    if move taken is .Some(net) {
+        let ran = try net.encode(mel, frames_to_encode(sound), abort)
+        if std.mem.replace(mut w.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+        ran?
+    } else {
+        w.cpu.encode(w.map.view_of(), w.parts, w.file.hparams, mel, abort)?
+    }
 }
 
 /// Scores every vocabulary entry after row `row` of the last `feed` call.
 priv fn Whisper.logits(mut w: Whisper, row: u64, mut out: [f32]) needs { SpeechHost } fails { SpeechError } {
-    if w.cuda is .Some(net) { net.logits(row, mut out)? }
-    else { w.cpu.logits(w.map.view_of(), w.parts, row, mut out) }
+    let taken = std.mem.replace(mut w.cuda, .None)
+    if move taken is .Some(net) {
+        let ran = try net.logits(row, mut out)
+        if std.mem.replace(mut w.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+        ran?
+    } else {
+        w.cpu.logits(w.map.view_of(), w.parts, row, mut out)
+    }
 }
 
 /// The language the encoded window most likely holds.
