@@ -3,7 +3,7 @@
 [![CI](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml)
 [![Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattmartinez/Murmur?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Murmur/releases/latest)
-[![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.20)
+[![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
 Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
@@ -72,7 +72,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 | ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
-- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.
@@ -119,7 +119,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 Murmur is pure Blood, from the PipeWire and Wayland clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.22 and Clang 19 or newer.
 
 	export PATH="$HOME/.blood/bin:$PATH"
 	blood pkg fetch
