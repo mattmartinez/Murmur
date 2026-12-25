@@ -499,12 +499,21 @@ priv fn run_download(p: Paths, m: Model) -> FetchState needs { http.Client, std.
 }
 
 test "release tail waits for delayed speech and caps on noise" {
-    assert !tail_done(1000.0, 0.0, 1150.0)
-    assert tail_done(1000.0, 0.0, 1220.0)
-    assert !tail_done(1000.0, 1210.0, 1220.0)
-    assert !tail_done(1000.0, 1260.0, 1350.0)
-    assert tail_done(1000.0, 1260.0, 1380.0)
-    assert tail_done(1000.0, 1440.0, 1450.0)
+    assert !tail_done(1000.0, 0.0, TAIL_MS, 1150.0)
+    assert tail_done(1000.0, 0.0, TAIL_MS, 1220.0)
+    assert !tail_done(1000.0, 1210.0, TAIL_MS, 1220.0)
+    assert !tail_done(1000.0, 1260.0, TAIL_MS, 1350.0)
+    assert tail_done(1000.0, 1260.0, TAIL_MS, 1380.0)
+    assert tail_done(1000.0, 1440.0, TAIL_MS, 1450.0)
+    assert tail_wait_ms(TailHint {}) == 220.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0), slow_open: true }) == 220.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0) }) == 61.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0), early_ready: true }) == 46.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(10.0), early_ready: true }) == 45.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(250.0) }) == 220.0
+    assert tail_remaining_ms(1000.0, 0.0, 60.0, 1020.0) == 40.0
+    assert tail_remaining_ms(1000.0, 0.0, 60.0, 1060.0) == 0.0
+    assert tail_remaining_ms(1000.0, 1050.0, 60.0, 1060.0) == 110.0
 
     // Quiet is twice the lowest level of the room, but never as loud as speech.
     for (room, limit) in [(0.001f32, 0.003f64), (0.004f32, 0.008f64), (0.2f32, 0.012f64)] {

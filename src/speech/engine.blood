@@ -24,6 +24,7 @@ priv linear struct SpeechPort {
     bell: std.os.Fd
     closing: AbortFlag
     verbose: bool
+    probe_memory: bool
 }
 
 pub linear enum SpeechJob {
@@ -49,12 +50,16 @@ pub linear struct Speech {
 /// Both Whisper and Parakeet run in pure Blood.
 pub fn Speech.parakeet_ok() -> bool { true }
 
+/// Startup options for the speech engine.
+@derive(Copy)
+pub struct SpeechOptions { pub verbose: bool = false, pub probe_memory: bool = false }
+
 /// Opens the engine. Nothing runs until a task runs `run_speech_worker`.
-pub fn Speech.start(verbose: bool) -> Speech needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+pub fn Speech.start(options: SpeechOptions) -> Speech needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let (news, bell) = std.sys.Unix.pair_nonblocking()?
     let told = std.sync.Channel.new<SpeechEvent>(0)
     let closing = AbortFlag.new()
-    let port = SpeechPort { told: told.sink(), bell: move bell, closing: closing.share(), verbose }
+    let port = SpeechPort { told: told.sink(), bell: move bell, closing: closing.share(), verbose: options.verbose, probe_memory: options.probe_memory }
     let s = Speech {
         jobs: std.sync.Channel.new<SpeechJob>(0),
         told: move told,
@@ -249,8 +254,10 @@ priv fn serve_speech(jobs: std.sync.Receiver<SpeechJob>, port: SpeechPort) needs
         list.push(Gpu { id: c.id.clone(), name: c.name.clone() })
     }
     let most_free: u64 = 0
-    if cuda is .Some(api) {
-        for card in cards { most_free = std.num.max(most_free, api.free_memory(card)) }
+    if port.probe_memory {
+        if cuda is .Some(api) {
+            for card in cards { most_free = std.num.max(most_free, api.free_memory(card)) }
+        }
     }
     port.tell(.Gpus { list: move list, most_free })
     let w = SpeechWorker { cuda, cards: move cards, wanted: .None, loaded: .None, engine: .None, gpu: -1 }
@@ -315,9 +322,19 @@ priv fn SpeechWorker.unload(mut w: SpeechWorker) needs { SpeechPlatform } {
     }
 }
 
-/// The card to load `bytes` of model on, or `.None` for the CPU.
+/// The card to load `bytes` of model on, or `.None` for the CPU. Skips probing free memory on
+/// unselected cards so idle GPUs stay asleep and the chosen card retains its context only once.
 priv fn SpeechWorker.place(w: SpeechWorker, port: SpeechPort, preference: str, bytes: u64) -> Option<u64> needs { SpeechPlatform } {
     if preference == "cpu" { return .None }
+    if preference != "auto" {
+        for i in 0..w.cards.len() {
+            if w.cards[i].id == preference { return .Some(i) }
+        }
+        log("selected GPU unavailable or low on memory, using CPU")
+        return .None
+    }
+    if w.cards.is_empty() { return .None }
+    if w.cards.len() == 1 { return .Some(0) }
     let free: Vec<(str, u64)> = []
     if w.cuda is .Some(api) {
         for c in w.cards {
@@ -326,9 +343,7 @@ priv fn SpeechWorker.place(w: SpeechWorker, port: SpeechPort, preference: str, b
             free.push((c.id.clone(), have))
         }
     }
-    let best = pick_gpu(preference, memory_needed(bytes), free)
-    if best.is_none() && preference != "auto" { log("selected GPU unavailable or low on memory, using CPU") }
-    best
+    pick_gpu(preference, memory_needed(bytes), free)
 }
 
 priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechModel) -> bool needs { SpeechPlatform } {
@@ -366,6 +381,13 @@ priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechMo
     match move opened {
         .Ok(whisper) => {
             w.gpu = if whisper.on_gpu() { (place ?? 0).to_i32() } else { -1 }
+            if whisper.on_gpu() {
+                match try whisper.learn_silence(hum(), port.closing) {
+                    .Ok(true) => (),
+                    .Ok(false) => log("no room to remember silence, so short dictations take longer"),
+                    .Err(err) => log("cannot learn silence: ${err.message()}"),
+                }
+            }
             w.keep(.Whisper { model: move whisper })
             w.loaded = .Some(model.clone())
             log("model ready in ${since(start)} ms")
@@ -378,15 +400,17 @@ priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechMo
     }
 }
 
-/// Three seconds of a pulsing hum. It reaches the decoder paths that silence skips.
-priv fn hum() -> Vec<f32> {
-    let out = Vec.with_capacity<f32>(3 * SAMPLE_RATE)
-    for i in 0..3 * SAMPLE_RATE {
+/// Three seconds of a pulsing hum for learning silence, or `samples` of it for warming Parakeet.
+priv fn hum_len(samples: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples)
+    for i in 0..samples {
         let at = i.to_f64() / SAMPLE_RATE.to_f64()
         out.push((0.1 * std.f64.sin(at * 880.0) * std.f64.sin(at * 2300.0) * (1.0 + std.f64.sin(at * 25.0))).to_f32())
     }
     out
 }
+
+priv fn hum() -> Vec<f32> { hum_len(3 * SAMPLE_RATE) }
 
 /// Stores `engine` as the loaded model and closes the one it replaces.
 priv fn SpeechWorker.keep(mut w: SpeechWorker, move engine: LoadedEngine) needs { SpeechPlatform } {
@@ -405,25 +429,7 @@ priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: st
             .Some(move said)
         },
         .Parakeet { model: pk } => {
-            let pk_abort = std.sync.Atomic.new(abort.is_set())
-            let done = std.sync.Atomic.new(false)
-            let watch = abort.cell_share()
-            let raw = scope {
-                let poller = fork {
-                    while !done.load(.Acquire) {
-                        if std.sync.Shared.with(watch, |c| c.load(.Acquire)) {
-                            pk_abort.store(true, .Release)
-                            break
-                        }
-                        std.sys.Clock.sleep(std.time.millis(5))
-                    }
-                }
-                let res = pk.transcribe(pcm, pk_abort)
-                done.store(true, .Release)
-                std.tasks.Task.join_ok(move poller)
-                res
-            }
-            std.sync.Shared.release_atomic(move watch)
+            let raw = pk.transcribe(pcm, abort)
             w.keep(.Parakeet { model: move pk })
             let mapped: std.Result<str, SpeechError> = match move raw {
                 .Ok(text) => .Ok(move text),
@@ -438,8 +444,20 @@ priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: st
 priv fn SpeechWorker.warm_up(mut w: SpeechWorker, closing: AbortFlag) needs { SpeechPlatform } {
     if w.gpu < 0 { return }
     let start = std.sys.Clock.now()
-    if w.hear(hum(), "Murmur.", "en", closing) is .Some(ran) {
-        if ran is .Err(err) { log("warm-up failed: ${err.message()}") } else { log("engine warm in ${since(start)} ms") }
+    let taken = std.mem.replace(mut w.engine, .None)
+    let .Some(engine) = move taken else { return }
+    match move engine {
+        .Whisper { model: whisper } => {
+            let ran = try whisper.warm_up()
+            w.keep(.Whisper { model: move whisper })
+            if ran is .Err(err) { log("warm-up failed: ${err.message()}") } else { log("engine warm in ${since(start)} ms") }
+        },
+        other => {
+            w.keep(move other)
+            if w.hear(hum_len(SAMPLE_RATE / 5), "", "en", closing) is .Some(ran) {
+                if ran is .Err(err) { log("warm-up failed: ${err.message()}") } else { log("engine warm in ${since(start)} ms") }
+            }
+        },
     }
 }
 

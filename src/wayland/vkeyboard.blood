@@ -7,7 +7,7 @@ pub const KEY_INSERT: u32 = 110
 
 priv const KEYS: u64 = 48
 priv const SPACE_KEY: u64 = 47
-priv const SETTLE: u64 = 12
+priv const SETTLE: u64 = 4
 priv const NO_SLOT: u64 = 96
 
 /// Every printing key, with what it types alone and with Shift.
@@ -164,6 +164,26 @@ pub fn Typist.keymap(t: Typist) -> Vec<u8> {
 }
 
 pub fn Typist.holds_shift(t: Typist) -> bool { t.shift }
+
+/// What remains unsent when typing is interrupted by a back-to-back dictation.
+pub enum TypeCut {
+    /// All keys have already been sent; only the final settle ticks remain.
+    Finished
+    /// A paste has not yet been pressed.
+    UnsentPaste
+    /// Characters starting at `at` that have not yet been sent.
+    Unsent { text: str }
+}
+
+pub fn Typist.cut(t: Typist) -> TypeCut {
+    if t.job == .Paste { return .UnsentPaste }
+    if t.job == .Spent || t.at >= t.text.len() { return .Finished }
+    let out = ""
+    for cp in t.text[t.at..] {
+        if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut out, c) }
+    }
+    .Unsent { text: move out }
+}
 
 pub fn Typist.step(mut t: Typist) -> TypeStep {
     if t.settle > 0 {

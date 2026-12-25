@@ -535,14 +535,14 @@ priv fn pk_subsample(file: [u8], s: ParakeetStem<ParakeetTensor>, mel: [f32], ba
 }
 
 /// Encodes mel frames and projects them for the joint network, one row per 80 ms.
-pub fn pk_cpu_encode(file: [u8], net: ParakeetEncoder, h: ParakeetShape, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { std.tasks.Tasks } fails { ParakeetError } {
+pub fn pk_cpu_encode(file: [u8], net: ParakeetEncoder, h: ParakeetShape, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { std.tasks.Tasks } fails { ParakeetError } {
     let hidden = pk_subsample(file, net.stem, mel, h.mels)
     let positions = pk_positions(pk_reach(hidden.len() / h.state), h.state)
     for block in net.blocks {
-        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        if abort.is_set() { fail ParakeetError.Cancelled }
         pk_feed_forward(file, block.before, mut hidden)
         pk_attend(file, block.attention, positions, h.heads, mut hidden)
-        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        if abort.is_set() { fail ParakeetError.Cancelled }
         pk_mix_frames(file, block.mixer, mut hidden)
         pk_feed_forward(file, block.after, mut hidden)
         hidden = pk_layer_norm(file, block.norm, hidden)

@@ -89,9 +89,9 @@ A new setup downloads Whisper large-v3 when an NVIDIA card has enough free memor
 
 | Model | Download | 6 second clip on an RTX 2080 Ti |
 |---|---|---|
-| Whisper large-v3 | 1.08 GB | 325 ms |
-| Parakeet | 669 MB | 55 ms |
-| Whisper small | 190 MB | 70 ms |
+| Whisper large-v3 | 1.08 GB | 130 ms |
+| Parakeet | 669 MB | 31 ms |
+| Whisper small | 190 MB | 37 ms |
 
 Murmur checks every download against a pinned SHA-256 hash. It frees the model after 10 idle minutes.
 
