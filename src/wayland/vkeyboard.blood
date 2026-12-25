@@ -7,7 +7,7 @@ pub const KEY_INSERT: u32 = 110
 
 priv const KEYS: u64 = 48
 priv const SPACE_KEY: u64 = 47
-priv const SETTLE: u64 = 12
+priv const SETTLE: u64 = 4
 priv const NO_SLOT: u64 = 96
 
 /// Every printing key, with what it types alone and with Shift.

@@ -137,6 +137,8 @@ pub linear struct App {
     pasting: bool
     /// Typing gives up at this time while keys stay down. Zero once typing has begun.
     keys_deadline: f64
+    /// True after the first Hyprland key-up check for the current typing attempt.
+    keys_checked: bool
 
     capsule: Capsule
     rec_open: bool
@@ -252,6 +254,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         focus_settled: 0.0,
         pasting: false,
         keys_deadline: 0.0,
+        keys_checked: false,
         capsule: Capsule {},
         rec_open: false,
         rec_ready: false,
@@ -825,6 +828,7 @@ priv fn App.settle(mut a: App) needs { Platform } {
     a.pcm = []
     a.reset_pause_ahead()
     a.keys_deadline = 0.0
+    a.keys_checked = false
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
     a.engine_used = now_ms()
@@ -1125,11 +1129,17 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
 /// Sends the last dictation to the focused app. The keys of a shortcut may still be down, or the hold key down again.
 priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    if a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+    if a.hypr.is_some() {
+        a.keys_deadline = now_ms() + KEYS_UP_MS
+        a.keys_checked = false
+    } else {
+        a.start_typing()
+    }
 }
 
 priv fn App.start_typing(mut a: App) needs { Platform } {
     a.keys_deadline = 0.0
+    a.keys_checked = false
     let text = "${a.said} "
     a.pasting = !a.settings.preserve_clipboard && a.copy_text(text) && a.way.type_paste()
     if a.pasting { return }
@@ -1143,6 +1153,7 @@ priv fn App.start_typing(mut a: App) needs { Platform } {
 
 /// Begins typing once the shortcut keys are up, or gives up when they stay down.
 priv fn App.await_keys(mut a: App) needs { Platform } {
+    a.keys_checked = true
     let held = if a.hypr is .Some(dir) { keys_held(dir) } else { false }
     if !held {
         a.start_typing()
@@ -1950,16 +1961,23 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     if a.win_open { a.draw_window(now) }
 }
 
+/// Sleep bound for the active dictation phase.
+priv fn App.phase_patience(a: App, now: f64) -> f64 {
+    if a.phase is .Listening { return 16.0 }
+    if a.phase is .Ending {
+        let left = tail_remaining_ms(a.ended, a.tail_speech, a.ending_tail, now)
+        return std.f64.min(16.0, std.f64.max(1.0, left))
+    }
+    if a.phase is .Typing {
+        return if a.keys_deadline > 0.0 { if a.keys_checked { 5.0 } else { 0.0 } } else { 2.0 }
+    }
+    1.0e12
+}
+
 /// How long the loop may sleep, or nothing when only an event can change anything.
 pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
-    let sooner: f64 = 1.0e12
-    if a.phase is .Listening { sooner = 16.0 }
-    if a.phase is .Ending {
-        let left = tail_remaining_ms(a.ended, a.tail_speech, a.ending_tail, now)
-        sooner = std.f64.min(16.0, std.f64.max(1.0, left))
-    }
-    if a.phase is .Typing { sooner = if a.keys_deadline > 0.0 { 5.0 } else { 3.0 } }
+    let sooner = a.phase_patience(now)
     if a.rec_open {
         let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
         sooner = std.f64.min(sooner, due)

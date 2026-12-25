@@ -70,7 +70,7 @@ priv const SEAT_KEYBOARD: u32 = 2
 priv const BUTTON_LEFT: u32 = 0x110
 priv const SHIFT_MASK: u32 = 1
 /// Keys per step. Apps kept up with 32 in tests, and a smaller burst leaves time to cancel a long text.
-priv const TYPE_BURST: u64 = 16
+priv const TYPE_BURST: u64 = 32
 
 priv const PROT_READ: i32 = 1
 priv const PROT_WRITE: i32 = 2

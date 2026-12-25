@@ -472,7 +472,7 @@ test "a paste presses Shift and Insert, then lets the keyboard go" {
         assert s.w.type_paste()
         let steps: u64 = 0
         while s.w.type_step() { steps += 1 }
-        assert steps == 25
+        assert steps == 9
         s.watch()
         let keyboard = made_by(s.seen, s.id_of("zwp_virtual_keyboard_manager_v1"), 0, 1)
         let order: Vec<u32> = []
@@ -497,8 +497,8 @@ test "typing waits for the keymap, then sends keys in bursts" {
             for q in s.seen { if q.id == keyboard && q.opcode == 1 { keys += 1 } }
             sizes.push(keys)
         }
-        assert sizes[..15] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 64, 80]
-        assert sizes.len() == 27
+        assert sizes[..6] == [0, 0, 0, 0, 64, 80]
+        assert sizes.len() == 10
         s.close()
     }
 }
@@ -646,7 +646,7 @@ priv fn push_typed(mut out: str, map: [u8], code: u32, shift: bool) {
 
 test "typing uses US keys and changes keymaps when the characters run out" {
     let t = Typist.of_text(['f', 'F'])
-    for _ in 0..12 { assert t.step() is .Wait }
+    for _ in 0..4 { assert t.step() is .Wait }
     assert t.step() is .Key { code: 33, shift: false, turn: false }
     assert t.step() is .Key { code: 33, shift: true, turn: true }
     assert t.holds_shift()
