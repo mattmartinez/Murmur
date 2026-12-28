@@ -1,5 +1,7 @@
 # Murmur
 
+[![BloodPkg](https://bloodpkg.org/badge/mattmartinez/murmur.svg)](https://bloodpkg.org/pkg/mattmartinez/murmur/)
+
 [![CI](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml)
 [![Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattmartinez/Murmur?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Murmur/releases/latest)
